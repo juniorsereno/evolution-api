@@ -1294,82 +1294,77 @@ export class ChatwootService {
     options?: Options,
     origin: OutboundOrigin = { kind: 'api' },
   ) {
-    try {
-      const parsedMedia = path.parse(decodeURIComponent(media));
-      let mimeType = mimeTypes.lookup(parsedMedia?.ext) || '';
-      let fileName = parsedMedia?.name + parsedMedia?.ext;
+    const parsedMedia = path.parse(decodeURIComponent(media));
+    let mimeType = mimeTypes.lookup(parsedMedia?.ext) || '';
+    let fileName = parsedMedia?.name + parsedMedia?.ext;
 
-      if (!mimeType) {
-        const parts = media.split('/');
-        fileName = decodeURIComponent(parts[parts.length - 1]);
+    if (!mimeType) {
+      const parts = media.split('/');
+      fileName = decodeURIComponent(parts[parts.length - 1]);
 
-        const response = await axios.get(media, {
-          responseType: 'arraybuffer',
-        });
-        const contentType = response.headers['content-type'];
-        if (typeof contentType !== 'string') throw new Error('Media response is missing a valid Content-Type.');
-        mimeType = contentType;
-      }
+      const response = await axios.get(media, {
+        responseType: 'arraybuffer',
+      });
+      const contentType = response.headers['content-type'];
+      if (typeof contentType !== 'string') throw new Error('Media response is missing a valid Content-Type.');
+      mimeType = contentType;
+    }
 
-      let type = 'document';
+    let type = 'document';
 
-      switch (mimeType.split('/')[0]) {
-        case 'image':
-          type = 'image';
-          break;
-        case 'video':
-          type = 'video';
-          break;
-        case 'audio':
-          type = 'audio';
-          break;
-        default:
-          type = 'document';
-          break;
-      }
-
-      if (type === 'audio') {
-        const data: SendAudioDto = {
-          number: number,
-          audio: media,
-          delay: Math.floor(Math.random() * (2000 - 500 + 1)) + 500,
-          quoted: options?.quoted,
-        };
-
-        sendTelemetry('/message/sendWhatsAppAudio');
-
-        const messageSent = await waInstance?.audioWhatsapp(data, null, true, origin);
-
-        return messageSent;
-      }
-
-      const documentExtensions = ['.gif', '.svg', '.tiff', '.tif', '.dxf', '.dwg'];
-      if (type === 'image' && parsedMedia && documentExtensions.includes(parsedMedia?.ext)) {
+    switch (mimeType.split('/')[0]) {
+      case 'image':
+        type = 'image';
+        break;
+      case 'video':
+        type = 'video';
+        break;
+      case 'audio':
+        type = 'audio';
+        break;
+      default:
         type = 'document';
-      }
+        break;
+    }
 
-      const data: SendMediaDto = {
+    if (type === 'audio') {
+      const data: SendAudioDto = {
         number: number,
-        mediatype: type as any,
-        fileName: fileName,
-        media: media,
-        delay: 1200,
+        audio: media,
+        delay: Math.floor(Math.random() * (2000 - 500 + 1)) + 500,
         quoted: options?.quoted,
       };
 
-      sendTelemetry('/message/sendMedia');
+      sendTelemetry('/message/sendWhatsAppAudio');
 
-      if (caption) {
-        data.caption = caption;
-      }
-
-      const messageSent = await waInstance?.mediaMessage(data, null, true, origin);
+      const messageSent = await waInstance?.audioWhatsapp(data, null, true, origin);
 
       return messageSent;
-    } catch (error) {
-      this.logger.error(error);
-      throw error; // Re-throw para que o erro seja tratado pelo caller
     }
+
+    const documentExtensions = ['.gif', '.svg', '.tiff', '.tif', '.dxf', '.dwg'];
+    if (type === 'image' && parsedMedia && documentExtensions.includes(parsedMedia?.ext)) {
+      type = 'document';
+    }
+
+    const data: SendMediaDto = {
+      number: number,
+      mediatype: type as any,
+      fileName: fileName,
+      media: media,
+      delay: 1200,
+      quoted: options?.quoted,
+    };
+
+    sendTelemetry('/message/sendMedia');
+
+    if (caption) {
+      data.caption = caption;
+    }
+
+    const messageSent = await waInstance?.mediaMessage(data, null, true, origin);
+
+    return messageSent;
   }
 
   public async onSendMessageError(instance: InstanceDto, conversation: number, error?: any) {
@@ -1409,11 +1404,38 @@ export class ChatwootService {
   }
 
   public async receiveWebhook(instance: InstanceDto, body: any) {
+    const conversation = body?.conversation;
+    const snapshots = conversation?.messages;
+    // The conversation snapshot may describe a newer message than the webhook event.
+    const snapshot = Array.isArray(snapshots)
+      ? (snapshots.find((message) => message?.id === body.id) ??
+        (snapshots.length === 1 && snapshots[0]?.id == null ? snapshots[0] : undefined))
+      : undefined;
+    const sourceId = body?.source_id ?? snapshot?.source_id;
+    const skipDelivery =
+      body?.private ||
+      body?.content_attributes?.external_echo === true ||
+      body?.content_attributes?.external_source === 'evolution_api';
+    const contact = conversation?.meta?.sender;
+    const chatId =
+      contact?.identifier ||
+      (typeof contact?.phone_number === 'string' ? contact.phone_number.replace('+', '') : undefined);
+    const isOutbound =
+      body?.event === 'message_created' &&
+      body.message_type === 'outgoing' &&
+      !skipDelivery &&
+      !(typeof sourceId === 'string' && sourceId.startsWith('WAID:')) &&
+      chatId !== '123456';
+    let sendConfirmed = false;
+
     try {
       await new Promise((resolve) => setTimeout(resolve, 500));
 
       const provider = await this.getProvider(instance);
-      if (!provider) return null;
+      if (!provider) {
+        if (isOutbound) throw new Error('Chatwoot provider unavailable');
+        return null;
+      }
 
       this.provider = provider;
       const deliveryTarget = this.deliveryTarget(provider);
@@ -1428,18 +1450,11 @@ export class ChatwootService {
         this.cache.delete(keyToDelete);
       }
 
-      if (
-        !body?.conversation ||
-        body.private ||
-        body.content_attributes?.external_echo === true ||
-        body.content_attributes?.external_source === 'evolution_api' ||
-        (body.event === 'message_updated' && !body.content_attributes?.deleted)
-      ) {
+      if (!conversation || skipDelivery || (body.event === 'message_updated' && !body.content_attributes?.deleted)) {
+        if (isOutbound) throw new Error('Chatwoot conversation unavailable');
         return { message: 'bot' };
       }
 
-      const chatId =
-        body.conversation.meta.sender?.identifier || body.conversation.meta.sender?.phone_number.replace('+', '');
       // Chatwoot to Whatsapp
       const messageReceived = body.content
         ? body.content
@@ -1449,8 +1464,12 @@ export class ChatwootService {
             .replaceAll(/(?<!`)`((?!\s)([^`*]+?)(?<!\s))`(?!`)/g, '```$1```') // Substitui ` por ```
         : body.content;
 
-      const senderName = body?.conversation?.messages[0]?.sender?.available_name || body?.sender?.name;
+      const senderName = snapshot?.sender?.available_name || body?.sender?.name;
       const waInstance = this.waMonitor.waInstances[instance.instanceName];
+      if (!waInstance) {
+        if (isOutbound) throw new Error('WhatsApp instance unavailable');
+        return { message: 'bot' };
+      }
       instance.instanceId = waInstance.instanceId;
 
       if (body.event === 'message_updated' && body.content_attributes?.deleted) {
@@ -1546,26 +1565,28 @@ export class ChatwootService {
         }
       }
 
-      if (body.message_type === 'outgoing' && body?.conversation?.messages?.length && chatId !== '123456') {
-        if (body?.conversation?.messages[0]?.source_id?.substring(0, 5) === 'WAID:') {
-          return { message: 'bot' };
-        }
+      if (isOutbound) {
+        if (!chatId) throw new Error('WhatsApp recipient unavailable');
 
-        if (!waInstance && body.conversation?.id) {
-          this.onSendMessageError(instance, body.conversation?.id, 'Instance not found');
-          return { message: 'bot' };
-        }
-
+        const attachments: { data_url?: unknown }[] = body.attachments ?? snapshot?.attachments ?? [];
+        const attachmentUrls = attachments.map((attachment) => {
+          const url = attachment?.data_url;
+          if (typeof url !== 'string' || !url.trim()) throw new Error('Chatwoot attachment URL unavailable');
+          return url;
+        });
         const origin: OutboundOrigin = {
           kind: 'chatwoot',
           accountId: provider.accountId,
           messageId: body.id,
           inboxId: body.inbox.id,
-          conversationId: body.conversation.id,
-          expectedParts: body.conversation.messages.reduce(
-            (count, message) => count + Math.max(message.attachments?.length || 0, 1),
-            0,
-          ),
+          conversationId: conversation.id,
+          expectedParts: Math.max(attachmentUrls.length, 1),
+        };
+        const mapping: ChatwootMessage = {
+          messageId: origin.messageId,
+          inboxId: origin.inboxId,
+          conversationId: origin.conversationId,
+          contactInboxSourceId: conversation.contact_inbox?.source_id,
         };
         let formatText: string;
         if (senderName === null || senderName === undefined) {
@@ -1578,83 +1599,49 @@ export class ChatwootService {
           formatText = textToConcat.join(formattedDelimiter);
         }
 
-        for (const message of body.conversation.messages) {
-          if (message.attachments && message.attachments.length > 0) {
-            for (const attachment of message.attachments) {
-              if (!messageReceived) {
-                formatText = null;
-              }
+        const quoted = await this.getQuotedMessage(body, instance);
+        if (attachmentUrls.length > 0) {
+          const sentAttachments: MessageModel[] = [];
+          for (const url of attachmentUrls) {
+            const sent = await this.sendAttachment(
+              waInstance,
+              chatId,
+              url,
+              messageReceived ? formatText : undefined,
+              { quoted },
+              origin,
+            );
+            if (!sent?.key?.id) throw new Error('WhatsApp attachment ID unavailable');
+            sentAttachments.push(sent);
+          }
+          sendConfirmed = true;
 
-              const options: Options = {
-                quoted: await this.getQuotedMessage(body, instance),
-              };
+          // A source ID in Vartana would mask a webhook error from a later attachment.
+          for (const sent of sentAttachments) {
+            await this.updateChatwootMessageId(sent, mapping, instance, deliveryTarget);
+          }
+        } else {
+          sendTelemetry('/message/sendText');
+          const data: SendTextDto = {
+            number: chatId,
+            text: formatText,
+            delay: Math.floor(Math.random() * (2000 - 500 + 1)) + 500,
+            quoted,
+          };
+          try {
+            const sent = await waInstance.textMessage(data, true, origin);
+            if (!sent?.key?.id) throw new Error('WhatsApp message ID unavailable');
+            sendConfirmed = true;
 
-              const messageSent = await this.sendAttachment(
-                waInstance,
-                chatId,
-                attachment.data_url,
-                formatText,
-                options,
-                origin,
-              );
-              if (!messageSent && body.conversation?.id) {
-                this.onSendMessageError(instance, body.conversation?.id);
-              }
-
-              await this.updateChatwootMessageId(
-                {
-                  ...messageSent,
-                },
-                {
-                  messageId: body.id,
-                  inboxId: body.inbox?.id,
-                  conversationId: body.conversation?.id,
-                  contactInboxSourceId: body.conversation?.contact_inbox?.source_id,
-                },
-                instance,
-                deliveryTarget,
-              );
+            if (Long.isLong(sent.messageTimestamp)) {
+              sent.messageTimestamp = sent.messageTimestamp.toNumber();
             }
-          } else {
-            const data: SendTextDto = {
-              number: chatId,
-              text: formatText,
-              delay: Math.floor(Math.random() * (2000 - 500 + 1)) + 500,
-              quoted: await this.getQuotedMessage(body, instance),
-            };
-
-            sendTelemetry('/message/sendText');
-
-            let messageSent: any;
-            try {
-              messageSent = await waInstance?.textMessage(data, true, origin);
-              if (!messageSent) {
-                throw new Error('Message not sent');
-              }
-
-              if (Long.isLong(messageSent?.messageTimestamp)) {
-                messageSent.messageTimestamp = messageSent.messageTimestamp?.toNumber();
-              }
-
-              await this.updateChatwootMessageId(
-                {
-                  ...messageSent,
-                },
-                {
-                  messageId: body.id,
-                  inboxId: body.inbox?.id,
-                  conversationId: body.conversation?.id,
-                  contactInboxSourceId: body.conversation?.contact_inbox?.source_id,
-                },
-                instance,
-                deliveryTarget,
-              );
-            } catch (error) {
-              if (!messageSent && body.conversation?.id && !isRejectedPreKeyQuery(error)) {
-                this.onSendMessageError(instance, body.conversation?.id, error);
-              }
-              throw error;
+            await this.updateChatwootMessageId(sent, mapping, instance, deliveryTarget);
+          } catch (error) {
+            if (!sendConfirmed && conversation.id && !isRejectedPreKeyQuery(error)) {
+              this.onSendMessageError(instance, conversation.id, error);
             }
+            throw error;
           }
         }
 
@@ -1717,12 +1704,21 @@ export class ChatwootService {
 
       return { message: 'bot' };
     } catch (error) {
-      this.logger.error(error);
-
-      if (body?.event === 'message_created' && body.message_type === 'outgoing' && isRejectedPreKeyQuery(error)) {
-        return { outboundError: 'WhatsApp rejected the encryption key request' };
+      if (isOutbound && !sendConfirmed) {
+        const outboundError = isRejectedPreKeyQuery(error)
+          ? 'WhatsApp rejected the encryption key request'
+          : 'WhatsApp send could not be confirmed';
+        this.logger.error({
+          event: 'chatwoot.outbound.failed',
+          instanceName: instance.instanceName,
+          messageId: body.id,
+          errorType: error instanceof Error ? error.name : typeof error,
+          outboundError,
+        });
+        return { outboundError };
       }
 
+      this.logger.error(error);
       return { message: 'bot' };
     }
   }
