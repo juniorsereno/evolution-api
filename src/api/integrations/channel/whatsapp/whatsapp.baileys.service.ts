@@ -155,6 +155,12 @@ import { PassThrough, Readable } from 'stream';
 import { v4 } from 'uuid';
 
 import { BaileysMessageProcessor } from './baileysMessage.processor';
+import {
+  ChatwootSendError,
+  ChatwootSendStage,
+  describeChatwootSendError,
+  isChatwootSendError,
+} from './chatwoot-send-error';
 import { decryptMessageEdit } from './encrypted-message-edit';
 import {
   captureGroupReceiptRecipients,
@@ -163,7 +169,6 @@ import {
   ReceiptStatus,
   receiptStatus,
 } from './message-receipt.service';
-import { isRejectedPreKeyQuery } from './pre-key-query-error';
 import { useVoiceCallsBaileys } from './voiceCalls/useVoiceCallsBaileys';
 
 export interface ExtendedIMessageKey extends proto.IMessageKey {
@@ -2340,21 +2345,26 @@ export class BaileysStartupService extends ChannelStartupService {
     if (ephemeralExpiration) option.ephemeralExpiration = ephemeralExpiration;
 
     messageId ??= generateMessageIDV2(this.client.user?.id);
-    await this.prismaRepository.messageOrigin.create({
-      data: {
-        instanceId: this.instanceId,
-        messageId,
-        origin: origin.kind,
-        ...(origin.kind === 'chatwoot'
-          ? {
-              chatwootAccountId: origin.accountId,
-              chatwootMessageId: origin.messageId,
-              chatwootInboxId: origin.inboxId,
-              chatwootConversationId: origin.conversationId,
-            }
-          : {}),
-      },
-    });
+    try {
+      await this.prismaRepository.messageOrigin.create({
+        data: {
+          instanceId: this.instanceId,
+          messageId,
+          origin: origin.kind,
+          ...(origin.kind === 'chatwoot'
+            ? {
+                chatwootAccountId: origin.accountId,
+                chatwootMessageId: origin.messageId,
+                chatwootInboxId: origin.inboxId,
+                chatwootConversationId: origin.conversationId,
+              }
+            : {}),
+        },
+      });
+    } catch (error) {
+      if (origin.kind === 'chatwoot') throw new ChatwootSendError('register_origin', error);
+      throw error;
+    }
     option.messageId = messageId;
 
     if (message['viewOnceMessage']) {
@@ -2489,6 +2499,18 @@ export class BaileysStartupService extends ChannelStartupService {
     );
   }
 
+  private async sendTypingPresence(jid: string, duration: number, presence: WAPresence) {
+    let remaining = duration;
+    while (remaining > 0) {
+      const interval = Math.min(remaining, 20000);
+      await this.client.presenceSubscribe(jid);
+      await this.client.sendPresenceUpdate(presence, jid);
+      await delay(interval);
+      await this.client.sendPresenceUpdate('paused', jid);
+      remaining -= interval;
+    }
+  }
+
   private async sendMessageWithTyping<T = proto.IMessage>(
     number: string,
     message: T,
@@ -2496,49 +2518,46 @@ export class BaileysStartupService extends ChannelStartupService {
     isIntegration = false,
     origin: OutboundOrigin = { kind: 'api' },
   ) {
-    const isWA = (await this.whatsappNumber({ numbers: [number] }))?.shift();
-
-    if (!isWA.exists && !isJidGroup(isWA.jid) && !isWA.jid.includes('@broadcast')) {
-      throw new BadRequestException(isWA);
-    }
-
-    const sender = isWA.jid.toLowerCase();
-
-    this.logger.verbose(`Sending message to ${sender}`);
+    let stage: ChatwootSendStage = 'recipient_lookup';
+    let chatwootGroup: GroupMetadata | undefined;
+    let sender: string;
 
     try {
-      if (options?.delay) {
+      const jid = origin.kind === 'chatwoot' ? createJid(number) : undefined;
+      if (jid && isJidGroup(jid)) {
+        stage = 'group_lookup';
+        chatwootGroup = await this.client.groupMetadata(jid);
+        if (!chatwootGroup) throw new Error('Group metadata unavailable');
+        sender = chatwootGroup.id.toLowerCase();
+      } else {
+        const isWA = (await this.whatsappNumber({ numbers: [number] }))?.shift();
+        if (!isWA.exists && !isJidGroup(isWA.jid) && !isWA.jid.includes('@broadcast')) {
+          if (origin.kind === 'chatwoot') throw new Error('Recipient is not registered on WhatsApp');
+          throw new BadRequestException(isWA);
+        }
+        sender = isWA.jid.toLowerCase();
+      }
+    } catch (error) {
+      if (origin.kind === 'chatwoot') throw new ChatwootSendError(stage, error);
+      throw error;
+    }
+
+    this.logger.verbose(`Sending message to ${sender}`);
+    stage = 'relay';
+
+    try {
+      if (options?.delay > 0) {
         this.logger.verbose(`Typing for ${options.delay}ms to ${sender}`);
-        if (options.delay > 20000) {
-          let remainingDelay = options.delay;
-          while (remainingDelay > 20000) {
-            await this.client.presenceSubscribe(sender);
-
-            await this.client.sendPresenceUpdate((options.presence as WAPresence) ?? 'composing', sender);
-
-            await delay(20000);
-
-            await this.client.sendPresenceUpdate('paused', sender);
-
-            remainingDelay -= 20000;
-          }
-          if (remainingDelay > 0) {
-            await this.client.presenceSubscribe(sender);
-
-            await this.client.sendPresenceUpdate((options.presence as WAPresence) ?? 'composing', sender);
-
-            await delay(remainingDelay);
-
-            await this.client.sendPresenceUpdate('paused', sender);
-          }
-        } else {
-          await this.client.presenceSubscribe(sender);
-
-          await this.client.sendPresenceUpdate((options.presence as WAPresence) ?? 'composing', sender);
-
-          await delay(options.delay);
-
-          await this.client.sendPresenceUpdate('paused', sender);
+        try {
+          await this.sendTypingPresence(sender, options.delay, (options.presence as WAPresence) ?? 'composing');
+        } catch (error) {
+          if (origin.kind !== 'chatwoot') throw error;
+          this.logger.warn({
+            event: 'chatwoot.outbound.typing_failed',
+            instanceName: this.instance.name,
+            messageId: origin.messageId,
+            ...describeChatwootSendError(new ChatwootSendError('typing', error)),
+          });
         }
       }
 
@@ -2563,14 +2582,16 @@ export class BaileysStartupService extends ChannelStartupService {
       let groupReceiptRecipients: string[][];
 
       if (isJidGroup(sender)) {
-        let group;
-        try {
-          const cache = this.configService.get<CacheConf>('CACHE');
-          if (!cache.REDIS.ENABLED && !cache.LOCAL.ENABLED) group = await this.findGroup({ groupJid: sender }, 'inner');
-          else group = await this.getGroupMetadataCache(sender);
-          // group = await this.findGroup({ groupJid: sender }, 'inner');
-        } catch {
-          throw new NotFoundException('Group not found');
+        let group: Pick<GroupMetadata, 'participants' | 'ephemeralDuration'> | undefined = chatwootGroup;
+        if (!group) {
+          try {
+            const cache = this.configService.get<CacheConf>('CACHE');
+            if (!cache.REDIS.ENABLED && !cache.LOCAL.ENABLED)
+              group = await this.findGroup({ groupJid: sender }, 'inner');
+            else group = await this.getGroupMetadataCache(sender);
+          } catch {
+            throw new NotFoundException('Group not found');
+          }
         }
 
         if (!group) {
@@ -2628,6 +2649,7 @@ export class BaileysStartupService extends ChannelStartupService {
         );
       }
 
+      stage = 'after_relay';
       if (Long.isLong(messageSent?.messageTimestamp)) {
         messageSent.messageTimestamp = messageSent.messageTimestamp?.toNumber();
       }
@@ -2779,10 +2801,10 @@ export class BaileysStartupService extends ChannelStartupService {
 
       return messageRaw;
     } catch (error) {
-      this.logger.error(error);
-      if (origin.kind === 'chatwoot' && origin.expectedParts === 1 && isRejectedPreKeyQuery(error)) {
-        throw error;
+      if (origin.kind === 'chatwoot') {
+        throw isChatwootSendError(error) ? error : new ChatwootSendError(stage, error);
       }
+      this.logger.error(error);
       throw new BadRequestException(error.toString());
     }
   }
@@ -2970,7 +2992,7 @@ export class BaileysStartupService extends ChannelStartupService {
     return statusSent;
   }
 
-  private async prepareMediaMessage(mediaMessage: MediaMessage) {
+  private async prepareMediaMessage(mediaMessage: MediaMessage, origin: OutboundOrigin['kind'] = 'api') {
     try {
       const type = mediaMessage.mediatype === 'ptv' ? 'video' : mediaMessage.mediatype;
 
@@ -3117,6 +3139,7 @@ export class BaileysStartupService extends ChannelStartupService {
         { userJid: this.instance.wuid },
       );
     } catch (error) {
+      if (origin === 'chatwoot') throw new ChatwootSendError('media_prepare', error);
       this.logger.error(error);
       throw new InternalServerErrorException(error?.toString() || error);
     }
@@ -3217,7 +3240,7 @@ export class BaileysStartupService extends ChannelStartupService {
 
     if (file) mediaData.media = file.buffer.toString('base64');
 
-    const generate = await this.prepareMediaMessage(mediaData);
+    const generate = await this.prepareMediaMessage(mediaData, origin.kind);
 
     const mediaSent = await this.sendMessageWithTyping(
       data.number,
