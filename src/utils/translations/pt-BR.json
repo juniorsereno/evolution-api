@@ -27,6 +27,12 @@
   "cw.contactMessage.number": "Número",
   "cw.message.notsent": "🚨 Não foi possível enviar a mensagem. Verifique sua conexão. {{error}}",
   "cw.message.numbernotinwhatsapp": "🚨 A mensagem não foi enviada, pois o contato não é um número válido do WhatsApp.",
+  "cw.message.sendError.group_unavailable": "Não foi possível acessar o grupo pelo WhatsApp conectado a esta caixa de entrada.",
+  "cw.message.sendError.recipient_unavailable": "O destinatário não está disponível no WhatsApp.",
+  "cw.message.sendError.attachment_download": "Não foi possível baixar o anexo para enviar pelo WhatsApp.",
+  "cw.message.sendError.attachment_upload": "O WhatsApp não aceitou o upload do anexo.",
+  "cw.message.sendError.attachment_prepare": "Não foi possível preparar o anexo para envio pelo WhatsApp.",
+  "cw.message.sendError.send_unconfirmed": "Não foi possível confirmar o envio desta mensagem pelo WhatsApp.",
   "cw.message.edited": "Mensagem editada",
   "cw.received.buttons": "Botões",
   "cw.received.poll": "Enquete"
