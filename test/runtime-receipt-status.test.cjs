@@ -217,3 +217,41 @@ test('each instance uses its own identity mapping even when WhatsApp message IDs
     assert.equal(await prisma.messageUpdate.count({ where: { instanceId: other.id } }), 1);
   } finally { await prisma.instance.delete({ where: { id: other.id } }); }
 });
+
+test('deletion, content edits and missing statuses never create a server receipt or clear unread messages', async () => {
+  const saved = await message('no-receipt', phone);
+  const { subject, dispatch } = receiver();
+  const key = saved.key;
+  const chat = await prisma.chat.create({ data: { instanceId: instance.id, remoteJid: phone, unreadMessages: 7 } });
+  const sent = [];
+  subject.sendDataWebhook = async (_, data) => sent.push(data);
+  try {
+    for (const update of [{}, { status: 999 }, { message: { conversation: 'edit' } }, { message: null }]) {
+      await dispatch({ 'messages.update': [{ key, update }] });
+    }
+    assert.deepEqual(sent.map(d => d.status), [undefined, 'DELETED']);
+    assert.equal((await prisma.chat.findUniqueOrThrow({ where: { id: chat.id } })).unreadMessages, 7);
+    const updates = await prisma.messageUpdate.findMany({ where: { messageId: saved.id } });
+    assert.deepEqual(updates.map(d => d.status), ['DELETED']);
+  } finally {
+    await prisma.chat.delete({ where: { id: chat.id } });
+  }
+});
+
+test('status zero remains ERROR without demoting an already read message', async () => {
+  const saved = await message('real-error', phone, true, { status: 'READ' });
+  const { subject, dispatch } = receiver();
+  const sent = [];
+  subject.sendDataWebhook = async (_, data) => sent.push(data);
+  await dispatch({ 'messages.update': [{ key: saved.key, update: { status: 0 } }] });
+  assert.deepEqual(sent.map(d => d.status), ['ERROR']);
+  assert.equal((await prisma.message.findUniqueOrThrow({ where: { id: saved.id } })).status, 'READ');
+});
+
+test('status plus content uses the receipt reconciler only once', async () => {
+  const saved = await message('with-edit', phone);
+  const { dispatch } = receiver();
+  await dispatch({ 'messages.update': [{ key: saved.key, update: { status: 2, message: { conversation: 'edit' } } }] });
+  const updates = await prisma.messageUpdate.findMany({ where: { messageId: saved.id } });
+  assert.deepEqual(updates.map(d => d.status), ['SERVER_ACK']);
+});

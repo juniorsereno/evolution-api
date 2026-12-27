@@ -43,3 +43,58 @@ const { configService } = require('../dist/config/env.config');
     await prisma.$disconnect();
   }
 });
+
+function retrySubject(t, failures) {
+  const { BaileysStartupService } = require('../dist/api/integrations/channel/whatsapp/whatsapp.baileys.service');
+  const s = Object.create(BaileysStartupService.prototype);
+  const events = [];
+  const original = { end() {} };
+  Object.assign(s, {
+    instance: { name: 'synthetic', id: 'test' }, client: original, reconnectGeneration: 0,
+    messageProcessor: { mount() {} }, messageHandle: { 'messages.upsert'() {} },
+    logger: { warn: e => events.push(e.event), error: e => events.push(e.event) },
+    prismaRepository: { instance: { async update() { throw new Error('db unavailable'); } } },
+    attempts: 0, async createClient() {
+      if (++s.attempts <= failures) throw new Error('before socket');
+      s.client = { end() {} };
+      return s.client;
+    },
+    closeSession: async () => {},
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const close = () => s.connectionUpdate({ connection: 'close', lastDisconnect: { error: { output: { statusCode: 408 } } } }, original);
+  const tick = async ms => { t.mock.timers.tick(ms); await new Promise(resolve => setImmediate(resolve)); };
+  return { s, events, close, tick };
+}
+
+test('duplicate close schedules one retry loop and two failures recover without another socket event', async t => {
+  const { s, close, tick } = retrySubject(t, 2);
+  await Promise.all([close(), close()]);
+  assert.equal(s.attempts, 1);
+  await tick(2999);
+  assert.equal(s.attempts, 1);
+  await tick(1);
+  assert.equal(s.attempts, 2);
+  await tick(6000);
+  assert.ok(s.client);
+  await tick(60000);
+  assert.equal(s.attempts, 3);
+});
+for (const action of ['restart', 'logoutInstance', 'prepareForRemoval']) {
+  test(action + ' invalidates a pending retry', async t => {
+    const { s, close, tick } = retrySubject(t, 1);
+    await close();
+    await s[action]();
+    await tick(60000);
+    assert.equal(s.attempts, action === 'restart' ? 2 : 1);
+    assert.equal(s.reconnectTimer, undefined);
+  });
+}
+test('retry exhaustion records closed state even if the database is unavailable', async t => {
+  const { s, events, close, tick } = retrySubject(t, Infinity);
+  await close();
+  for (const ms of [3000, 6000, 12000, 60000]) await tick(ms);
+  assert.equal(s.attempts, 4);
+  assert.equal(s.connectionStatus.state, 'close');
+  assert.deepEqual(events.slice(-2), ['connection.retry.exhausted', 'connection.retry.persistence.failed']);
+});
