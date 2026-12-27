@@ -35,5 +35,6 @@
   "cw.message.sendError.send_unconfirmed": "Não foi possível confirmar o envio desta mensagem pelo WhatsApp.",
   "cw.message.edited": "Mensagem editada",
   "cw.received.buttons": "Botões",
-  "cw.received.poll": "Enquete"
+  "cw.received.poll": "Enquete",
+  "cw.received.vote": "Voto na enquete"
 }

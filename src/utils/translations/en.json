@@ -35,5 +35,6 @@
   "cw.import.batchFailed": "This history batch could not be fully processed. Its import into the inbox was not confirmed.",
   "cw.import.progressUnknown": "not reported",
   "cw.received.buttons": "Buttons",
-  "cw.received.poll": "Poll"
+  "cw.received.poll": "Poll",
+  "cw.received.vote": "Poll vote"
 }

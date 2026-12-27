@@ -7,6 +7,7 @@ const EventEmitter2 = require('eventemitter2');
 if (new URL(process.env.DATABASE_CONNECTION_URI).pathname !== '/evolution_runtime_test' ||
     new URL(process.env.CHATWOOT_IMPORT_DATABASE_CONNECTION_URI).pathname !== '/evolution_import_test') throw Error('Disposable databases required');
 process.env.DATABASE_SAVE_DATA_NEW_MESSAGE = 'true';
+process.env.CHATWOOT_RICH_MESSAGES_SINCE = '1700000000';
 const { ChatwootService } = require((process.env.EVOLUTION_TEST_DIST || '../dist') + '/api/integrations/chatbot/chatwoot/services/chatwoot.service');
 const { BaileysStartupService } = require((process.env.EVOLUTION_TEST_DIST || '../dist') + '/api/integrations/channel/whatsapp/whatsapp.baileys.service');
 const { configService } = require('../dist/config/env.config');
@@ -279,4 +280,56 @@ test('a template cannot quote a message owned by another instance',async()=>{
   await prisma.message.update({where:{id:m.id},data:{messageType:'templateMessage',contextInfo:context,message:{templateMessage:{contextInfo:context,hydratedTemplate:{hydratedContentText:'Synthetic',imageMessage:{mimetype:'image/png'}}}}}});
   await s.replayPendingMessages(scope());assert.equal(posts,1);assert.equal(lastPostedBody.source_reply_id,undefined);
  }finally{await prisma.instance.delete({where:{id:other.id}});}
+});
+
+test('old templates, polls and votes are held across restarts without delaying ordinary messages', async () => {
+  const service = subject();
+  for (const message of [
+    { templateMessage: { hydratedTemplate: { hydratedContentText: 'Before' } } },
+    { pollCreationMessageV3: { name: 'Before', options: [{ optionName: 'A' }] } },
+    { pollUpdateMessage: { vote: { selectedOptions: ['A'] } } },
+  ]) {
+    const messageType = Object.keys(message)[0];
+    const expired = { ...data(messageType, phone), messageTimestamp: 1699999999, messageType, message };
+    await service.eventWhatsapp('messages.upsert', scope(), expired);
+    const row = await pending(service, messageType, phone);
+    await prisma.message.update({ where: { id: row.id }, data: expired });
+  }
+  const plain = await pending(service, 'ordinary', phone);
+  await prisma.message.update({ where: { id: plain.id }, data: { messageTimestamp: 1699999999 } });
+  await service.replayPendingMessages(scope());
+  await subject().replayPendingMessages(scope());
+  assert.equal(posts, 1);
+  assert.equal((await app.query('SELECT source_id FROM messages')).rows[0].source_id, 'WAID:ordinary');
+  assert.equal(await prisma.message.count({ where: { instanceId: instance.id, chatwootDeliveryPending: true } }), 3);
+});
+
+test('decoded poll updates arrive once without exposing the encrypted payload', async () => {
+  const service = subject();
+  const row = await pending(service, 'vote', phone);
+  await prisma.message.update({ where: { id: row.id }, data: {
+    messageType: 'pollUpdateMessage',
+    message: { pollUpdateMessage: { vote: { selectedOptions: ['Manhã', 'Tarde'], encPayload: 'private' } } },
+  } });
+  await service.replayPendingMessages(scope());
+  await subject().replayPendingMessages(scope());
+  assert.equal(posts, 1);
+  assert.match(lastPostedBody.content, /Manhã\nTarde/);
+  assert.doesNotMatch(lastPostedBody.content, /private/);
+});
+
+test('live template preserves a group participant and never executes a button', async () => {
+  const msg = data('live-template', '120363000000000000@g.us');
+  msg.key.participant = phone;
+  msg.pushName = 'Synthetic';
+  msg.messageType = 'templateMessage';
+  msg.message = { templateMessage: { hydratedTemplate: { hydratedContentText: 'Aviso', hydratedButtons: [
+    { quickReplyButton: { displayText: 'Recebido', id: 'hidden' } },
+  ] } } };
+  const service = subject();
+  service.createConversation = async () => 42;
+  await service.eventWhatsapp('messages.upsert', scope(), msg);
+  assert.equal(posts, 1);
+  assert.match(lastPostedBody.content, /Synthetic.*Aviso.*Recebido/s);
+  assert.doesNotMatch(lastPostedBody.content, /hidden/);
 });
