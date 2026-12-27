@@ -358,3 +358,34 @@ test('group labels distinguish LIDs from phone numbers and tolerate absent metad
  assert.equal(groupContent({participant:'1@s.whatsapp.net'},undefined,'Aviso'),'Aviso');
  assert.match(groupContent({participant:'100@lid',participantAlt:'12025550123:2@s.whatsapp.net'},'Ana','Aviso'),/\+1.*Ana.*Aviso/s);
 });
+
+test('an expired document stays pending without blocking new downloads or retrying every minute', async () => {
+  const s = subject();
+  const channel = s.waMonitor.waInstances[instance.name];
+  const download = channel.getBase64FromMediaMessage;
+  const attempts = [];
+  channel.getBase64FromMediaMessage = async ({message}) => {
+    attempts.push(message.key.id);
+    throw Error('Synthetic unavailable document');
+  };
+  const old = await pending(s, 'old-document', phone);
+  const fresh = await pending(s, 'fresh-document', phone);
+  const document = {messageType: 'documentMessage', message: {documentMessage: {fileName: 'a.txt', mimetype: 'text/plain'}}};
+  await prisma.message.update({where:{id:old.id}, data:document});
+  await prisma.message.update({where:{id:fresh.id}, data:{...document, messageTimestamp: Math.floor(Date.now()/1000)}});
+  await s.replayPendingMessages(scope());
+  assert.ok(s.deferredDocuments.get(old.id) > Date.now() + 29 * 60000);
+  assert.equal(s.deferredDocuments.has(fresh.id), false);
+  assert.equal((await prisma.message.findUnique({where:{id:old.id}})).chatwootDeliveryPending, true);
+  channel.getBase64FromMediaMessage = download;
+  await s.replayPendingMessages(scope());
+  assert.equal(posts, 1);
+  assert.equal((await prisma.message.findUnique({where:{id:fresh.id}})).chatwootDeliveryPending, false);
+  assert.equal((await prisma.message.findUnique({where:{id:old.id}})).chatwootDeliveryPending, true);
+  s.deferredDocuments.set(old.id, Date.now() - 1);
+  await s.replayPendingMessages(scope());
+  await s.replayPendingMessages(scope());
+  assert.equal(posts, 2);
+  assert.equal((await prisma.message.findUnique({where:{id:old.id}})).chatwootDeliveryPending, false);
+  assert.equal(attempts.length, 2);
+});

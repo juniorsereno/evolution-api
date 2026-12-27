@@ -50,3 +50,14 @@ test('a socket download failure is reported instead of returning a false success
   };
   await assert.rejects(subject.getBase64FromMediaMessage({ message: message('image') }), error => error.status === 400 && error.message.includes('Error: synthetic fallback failure'));
 });
+
+test('a failed download never exposes the signed URL to the API caller or logs', async (t) => {
+  const errorLog = t.mock.method(subject.logger, 'error', () => {});
+  subject.client = {
+    downloadMediaMessage: async () => { throw Error('primary'); },
+    downloadContentFromMessage: async () => { throw Error('Failed to fetch stream from https://example.invalid/private-signature'); }
+  };
+  await assert.rejects(subject.getBase64FromMediaMessage({ message: message('document') }),
+    error => error.status === 400 && error.message.includes('Error: WhatsApp media download failed'));
+  assert.doesNotMatch(JSON.stringify(errorLog.mock.calls.map(call => call.arguments)), /private-signature/);
+});

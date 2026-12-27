@@ -4235,8 +4235,13 @@ export class BaileysStartupService extends ChannelStartupService {
           buffer = Buffer.concat(chunks);
           this.logger.info('Download Media with downloadContentFromMessage was successful!');
         } catch (fallbackErr) {
-          this.logger.error('Download Media with downloadContentFromMessage also failed!');
-          throw fallbackErr;
+          // Media fetch errors can contain signed URLs in both message and data.
+          const status = (fallbackErr as Boom)?.output?.statusCode;
+          this.logger.error({ event: 'media.download.failed', status });
+          if (fallbackErr instanceof Error && !status && !/https?:\/\//i.test(fallbackErr.message)) {
+            throw new Error(fallbackErr.message);
+          }
+          throw new Error('WhatsApp media download failed');
         }
       }
       const typeMessage = getContentType(msg.message);
