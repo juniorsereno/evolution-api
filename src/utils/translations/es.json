@@ -23,5 +23,11 @@
   "cw.contactMessage.number": "Numero",
   "cw.message.notsent": "🚨 El mensaje no se pudo enviar. Comprueba tu conexión. {{error}}",
   "cw.message.numbernotinwhatsapp": "🚨 El mensaje no fue enviado porque el contacto no es un número de Whatsapp válido.",
+  "cw.message.sendError.group_unavailable": "La cuenta de WhatsApp conectada a esta bandeja no pudo acceder al grupo.",
+  "cw.message.sendError.recipient_unavailable": "El destinatario no está disponible en WhatsApp.",
+  "cw.message.sendError.attachment_download": "No se pudo descargar el archivo adjunto para enviarlo por WhatsApp.",
+  "cw.message.sendError.attachment_upload": "No se pudo subir el archivo adjunto a WhatsApp.",
+  "cw.message.sendError.attachment_prepare": "No se pudo preparar el archivo adjunto para WhatsApp.",
+  "cw.message.sendError.send_unconfirmed": "No se pudo confirmar el envío de este mensaje por WhatsApp.",
   "cw.message.edited": "Mensaje editado"
 }

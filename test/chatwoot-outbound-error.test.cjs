@@ -1,4 +1,6 @@
 const assert = require('node:assert/strict');
+const { once } = require('node:events');
+const { createServer } = require('node:http');
 const { after, test } = require('node:test');
 const { Boom } = require('@hapi/boom');
 const { ChatwootService } = require('../dist/api/integrations/chatbot/chatwoot/services/chatwoot.service');
@@ -37,6 +39,111 @@ function attachmentService(t, mediaMessage) {
   pgClient = service.pgClient;
   return service;
 }
+
+function groupWebhook(t, groupMetadata, client = {}) {
+  const channel = Object.assign(Object.create(BaileysStartupService.prototype), {
+    instance: { id: 'synthetic' },
+    configService: {
+      get(key) {
+        if (key === 'DATABASE') return { SAVE_DATA: { NEW_MESSAGE: false } };
+        if (key === 'CACHE') return { REDIS: { ENABLED: true }, LOCAL: { ENABLED: false } };
+        return { ENABLED: false };
+      },
+    },
+    localWebhook: { enabled: false },
+    logger: { verbose() {}, warn: t.mock.fn(), error: t.mock.fn() },
+    client: {
+      user: { id: recipient },
+      presenceSubscribe: async () => {},
+      sendPresenceUpdate: async () => {},
+      groupMetadata,
+      ...client,
+    },
+    findChatwoot: async () => provider,
+    whatsappNumber: async () => [{ exists: true, jid: group }],
+    getGroupMetadataCache: groupMetadata,
+    prepareMessage: message => message,
+    sendMessage: t.mock.fn(async () => ({
+      key: { id: 'sent-to-group', remoteJid: group, fromMe: true },
+      message: { conversation: 'Synthetic' },
+    })),
+    sendDataWebhook() {},
+  });
+  const service = new ChatwootService({ waInstances: { [name]: channel } }, configService, {}, {
+    has: async () => false,
+    set() {},
+  });
+  service.logger.error = t.mock.fn();
+  service.getQuotedMessage = async () => undefined;
+  service.onSendMessageError = t.mock.fn(async () => {});
+  service.updateChatwootMessageId = t.mock.fn(async () => {});
+  pgClient = service.pgClient;
+  return { channel, service };
+}
+
+test('a group that WhatsApp cannot find is reported as unavailable before relay', async (t) => {
+  const { channel, service } = groupWebhook(t, async () => {
+    throw new Boom('item-not-found', { data: 404 });
+  });
+  const result = await service.receiveWebhook({ instanceName: name }, { ...outgoingPdf([]), content: 'Synthetic' });
+
+  assert.deepEqual(result, { outboundError: 'WhatsApp group is unavailable' });
+  assert.equal(channel.sendMessage.mock.callCount(), 0);
+  assert.equal(service.onSendMessageError.mock.callCount(), 1);
+  const [log] = service.logger.error.mock.calls[0].arguments;
+  assert.equal(log.stage, 'group_lookup');
+  assert.equal(log.upstreamStatus, 404);
+});
+
+test('a failed typing notification still attempts the actual WhatsApp send once', async (t) => {
+  const { channel, service } = groupWebhook(t, async () => ({ id: group, participants: [] }), {
+    sendPresenceUpdate: async () => { throw new Boom('Connection Closed', { statusCode: 428 }); },
+  });
+  const result = await service.receiveWebhook({ instanceName: name }, { ...outgoingPdf([]), content: 'Synthetic' });
+
+  assert.deepEqual(result, { message: 'bot' });
+  assert.equal(channel.sendMessage.mock.callCount(), 1);
+  assert.equal(channel.logger.warn.mock.calls[0].arguments[0].stage, 'typing');
+  assert.equal(service.onSendMessageError.mock.callCount(), 0);
+});
+
+test('a failed relay after a typing error is reported without retrying the message', async (t) => {
+  const connectionClosed = new Boom('Connection Closed', { statusCode: 428 });
+  const { channel, service } = groupWebhook(t, async () => ({ id: group, participants: [] }), {
+    presenceSubscribe: async () => { throw connectionClosed; },
+  });
+  channel.sendMessage = t.mock.fn(async () => { throw connectionClosed; });
+
+  const result = await service.receiveWebhook({ instanceName: name }, { ...outgoingPdf([]), content: 'Synthetic' });
+
+  assert.deepEqual(result, { outboundError: 'WhatsApp send could not be confirmed' });
+  assert.equal(channel.sendMessage.mock.callCount(), 1);
+  const [log] = service.logger.error.mock.calls[0].arguments;
+  assert.equal(log.stage, 'relay');
+  assert.equal(log.upstreamStatus, 428);
+});
+
+test('a PDF download failure retains the HTTP status without logging the signed URL', async (t) => {
+  const server = createServer((_, response) => {
+    response.writeHead(403).end();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const media = `http://127.0.0.1:${server.address().port}/file/synthetic-signature/report.pdf`;
+  const { channel, service } = groupWebhook(t, async () => ({ id: group, participants: [] }), {
+    waUploadToServer: t.mock.fn(),
+  });
+  const result = await service.receiveWebhook({ instanceName: name }, outgoingPdf([{ data_url: media }]));
+
+  assert.deepEqual(result, { outboundError: 'WhatsApp attachment could not be downloaded' });
+  assert.equal(channel.sendMessage.mock.callCount(), 0);
+  assert.equal(channel.client.waUploadToServer.mock.callCount(), 0);
+  const [log] = service.logger.error.mock.calls[0].arguments;
+  assert.equal(log.stage, 'media_prepare');
+  assert.equal(log.upstreamStatus, 403);
+  assert.doesNotMatch(JSON.stringify([log, channel.logger.error.mock.calls]), /synthetic-signature/);
+});
 
 test('a rejected WhatsApp key query fails the outbound Vartana webhook', async () => {
   const channel = Object.assign(Object.create(BaileysStartupService.prototype), {

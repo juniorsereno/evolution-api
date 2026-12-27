@@ -1,6 +1,6 @@
 import { InstanceDto } from '@api/dto/instance.dto';
 import { Options, Quoted, SendAudioDto, SendMediaDto, SendTextDto } from '@api/dto/sendMessage.dto';
-import { isRejectedPreKeyQuery } from '@api/integrations/channel/whatsapp/pre-key-query-error';
+import { ChatwootSendError, describeChatwootSendError } from '@api/integrations/channel/whatsapp/chatwoot-send-error';
 import { ChatwootDto } from '@api/integrations/chatbot/chatwoot/dto/chatwoot.dto';
 import { postgresClient } from '@api/integrations/chatbot/chatwoot/libs/postgres.client';
 import { chatwootImport } from '@api/integrations/chatbot/chatwoot/utils/chatwoot-import-helper';
@@ -104,14 +104,17 @@ export class ChatwootService {
     return client;
   }
 
-  public getClientCwConfig(): ChatwootAPIConfig & { nameInbox: string; mergeBrazilContacts: boolean } {
+  public getClientCwConfig(provider: ChatwootModel = this.provider): ChatwootAPIConfig & {
+    nameInbox: string;
+    mergeBrazilContacts: boolean;
+  } {
     return {
-      basePath: this.provider.url,
+      basePath: provider.url,
       with_credentials: true,
       credentials: 'include',
-      token: this.provider.token,
-      nameInbox: this.provider.nameInbox,
-      mergeBrazilContacts: this.provider.mergeBrazilContacts,
+      token: provider.token,
+      nameInbox: provider.nameInbox,
+      mergeBrazilContacts: provider.mergeBrazilContacts,
     };
   }
 
@@ -1302,12 +1305,17 @@ export class ChatwootService {
       const parts = media.split('/');
       fileName = decodeURIComponent(parts[parts.length - 1]);
 
-      const response = await axios.get(media, {
-        responseType: 'arraybuffer',
-      });
-      const contentType = response.headers['content-type'];
-      if (typeof contentType !== 'string') throw new Error('Media response is missing a valid Content-Type.');
-      mimeType = contentType;
+      try {
+        const response = await axios.get(media, {
+          responseType: 'arraybuffer',
+        });
+        const contentType = response.headers['content-type'];
+        if (typeof contentType !== 'string') throw new Error('Media response is missing a valid Content-Type.');
+        mimeType = contentType;
+      } catch (error) {
+        if (origin.kind === 'chatwoot') throw new ChatwootSendError('media_prepare', error);
+        throw error;
+      }
     }
 
     let type = 'document';
@@ -1367,36 +1375,13 @@ export class ChatwootService {
     return messageSent;
   }
 
-  public async onSendMessageError(instance: InstanceDto, conversation: number, error?: any) {
-    this.logger.verbose(`onSendMessageError ${JSON.stringify(error)}`);
-
-    const client = await this.clientCw(instance);
-
-    if (!client) {
-      return;
-    }
-
-    if (error && error?.status === 400 && error?.message[0]?.exists === false) {
-      client.messages.create({
-        accountId: this.provider.accountId,
-        conversationId: conversation,
-        data: {
-          content: `${i18next.t('cw.message.numbernotinwhatsapp')}`,
-          message_type: 'outgoing',
-          private: true,
-        },
-      });
-
-      return;
-    }
-
-    client.messages.create({
-      accountId: this.provider.accountId,
+  private async onSendMessageError(provider: ChatwootModel, conversation: number, reason: string) {
+    const client = new ChatwootClient({ config: this.getClientCwConfig(provider) });
+    await client.messages.create({
+      accountId: Number(provider.accountId),
       conversationId: conversation,
       data: {
-        content: i18next.t('cw.message.notsent', {
-          error: error ? `_${error.toString()}_` : '',
-        }),
+        content: i18next.t(`cw.message.sendError.${reason}`),
         message_type: 'outgoing',
         private: true,
       },
@@ -1427,11 +1412,12 @@ export class ChatwootService {
       !(typeof sourceId === 'string' && sourceId.startsWith('WAID:')) &&
       chatId !== '123456';
     let sendConfirmed = false;
+    let provider: ChatwootModel | null = null;
 
     try {
       await new Promise((resolve) => setTimeout(resolve, 500));
 
-      const provider = await this.getProvider(instance);
+      provider = await this.getProvider(instance);
       if (!provider) {
         if (isOutbound) throw new Error('Chatwoot provider unavailable');
         return null;
@@ -1628,21 +1614,14 @@ export class ChatwootService {
             delay: Math.floor(Math.random() * (2000 - 500 + 1)) + 500,
             quoted,
           };
-          try {
-            const sent = await waInstance.textMessage(data, true, origin);
-            if (!sent?.key?.id) throw new Error('WhatsApp message ID unavailable');
-            sendConfirmed = true;
+          const sent = await waInstance.textMessage(data, true, origin);
+          if (!sent?.key?.id) throw new Error('WhatsApp message ID unavailable');
+          sendConfirmed = true;
 
-            if (Long.isLong(sent.messageTimestamp)) {
-              sent.messageTimestamp = sent.messageTimestamp.toNumber();
-            }
-            await this.updateChatwootMessageId(sent, mapping, instance, deliveryTarget);
-          } catch (error) {
-            if (!sendConfirmed && conversation.id && !isRejectedPreKeyQuery(error)) {
-              this.onSendMessageError(instance, conversation.id, error);
-            }
-            throw error;
+          if (Long.isLong(sent.messageTimestamp)) {
+            sent.messageTimestamp = sent.messageTimestamp.toNumber();
           }
+          await this.updateChatwootMessageId(sent, mapping, instance, deliveryTarget);
         }
 
         const chatwootRead = this.configService.get<Chatwoot>('CHATWOOT').MESSAGE_READ;
@@ -1705,16 +1684,25 @@ export class ChatwootService {
       return { message: 'bot' };
     } catch (error) {
       if (isOutbound && !sendConfirmed) {
-        const outboundError = isRejectedPreKeyQuery(error)
-          ? 'WhatsApp rejected the encryption key request'
-          : 'WhatsApp send could not be confirmed';
+        const { outboundError, reason, stage, upstreamStatus } = describeChatwootSendError(error);
         this.logger.error({
           event: 'chatwoot.outbound.failed',
           instanceName: instance.instanceName,
           messageId: body.id,
-          errorType: error instanceof Error ? error.name : typeof error,
+          stage,
+          reason,
+          upstreamStatus,
           outboundError,
         });
+        if (provider && conversation?.id && reason !== 'pre_key_rejected') {
+          void this.onSendMessageError(provider, conversation.id, reason).catch(() => {
+            this.logger.warn({
+              event: 'chatwoot.outbound.note_failed',
+              instanceName: instance.instanceName,
+              messageId: body.id,
+            });
+          });
+        }
         return { outboundError };
       }
 

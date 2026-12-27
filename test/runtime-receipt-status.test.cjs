@@ -139,8 +139,7 @@ test('invalid timestamps are not interpreted as delivery or read confirmations',
 
  test('the send pipeline stores recipient aliases and expected attachment count before handling receipts', async () => {
   const { subject } = receiver();
-  subject.whatsappNumber = async () => [{ exists: true, jid: group }];
-  subject.getGroupMetadataCache = async () => ({ participants: [
+  subject.client.groupMetadata = async () => ({ id: group, participants: [
     { id: '100000000001@lid', phoneNumber: '12025550101@s.whatsapp.net' },
     { id: '100000000002@lid', phoneNumber: phone },
   ] });
