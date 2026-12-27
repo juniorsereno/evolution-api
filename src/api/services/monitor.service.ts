@@ -104,13 +104,13 @@ export class WAMonitoringService {
       where,
       omit: { token: omitToken },
       include: {
-        Chatwoot: true,
-        Proxy: true,
+        Chatwoot: { omit: { token: omitToken } },
+        Proxy: { omit: { password: omitToken } },
         Rabbitmq: true,
         Nats: true,
         Sqs: true,
         Websocket: true,
-        Setting: true,
+        Setting: { omit: { wavoipToken: omitToken } },
         _count: {
           select: {
             Message: true,

@@ -233,3 +233,58 @@ test('a failed second attachment does not publish a partial send as confirmed', 
   assert.deepEqual(result, { outboundError: 'WhatsApp send could not be confirmed' });
   assert.equal(service.updateChatwootMessageId.mock.callCount(), 0);
 });
+
+test('retries a transient 404 only during PDF preparation and relays once', async (t) => {
+  const { channel } = groupWebhook(t, async () => ({ id: group, participants: [] }));
+  const { ChatwootSendError } = require('../dist/api/integrations/channel/whatsapp/chatwoot-send-error');
+  let attempts = 0;
+  channel.prepareMediaMessage = async () => {
+    if (++attempts === 1) throw new ChatwootSendError('media_prepare', new Boom('Failed to fetch stream from test', { statusCode: 404 }));
+    return { message: { documentMessage: {} } };
+  };
+  channel.sendMessageWithTyping = t.mock.fn(async () => ({ key: { id: 'only-once' } }));
+  await channel.mediaMessage({ number: group, media: pdf.data_url }, null, true, { kind: 'chatwoot' });
+  assert.equal(attempts, 2);
+  assert.equal(channel.sendMessageWithTyping.mock.callCount(), 1);
+});
+
+test('a manual retry refuses partial delivery, stale accounts and ambiguous attempts', async (t) => {
+  const send = t.mock.fn(async () => ({ key: { id: 'accepted' } }));
+  const service = attachmentService(t, send);
+  service.getProvider = async () => ({ ...provider, enabled: true });
+  const retry = { ...outgoingPdf(), account: { id: 6 }, status: 'failed', evolution_retry: true };
+  const existing = t.mock.fn(async () => ({ messageId: 'part-1' }));
+  service.prismaRepository.messageOrigin = { findFirst: existing };
+  const call = data => service.receiveWebhook({ instanceName: name }, data);
+  assert.ok((await call({ ...retry, account: { id: 7 } })).outboundError);
+  assert.ok((await call(retry)).outboundError);
+  assert.equal(existing.mock.callCount(), 1);
+  assert.equal(send.mock.callCount(), 0);
+  existing.mock.mockImplementation(async () => null);
+  assert.deepEqual(await call(retry), { message: 'bot' });
+  assert.equal(send.mock.callCount(), 1);
+});
+
+test('a manual retry arriving while the original PDF is being prepared cannot relay a second copy', async (t) => {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const send = t.mock.fn(async () => {
+    started.resolve();
+    await release.promise;
+    return { key: { id: 'original' } };
+  });
+  const service = attachmentService(t, send);
+  const original = service.receiveWebhook({ instanceName: name }, outgoingPdf());
+  await started.promise;
+  try {
+    const other = attachmentService(t, send);
+    const result = await other.receiveWebhook({ instanceName: name }, {
+      ...outgoingPdf(), account: { id: 6 }, status: 'failed', evolution_retry: true,
+    });
+    assert.deepEqual(result, { outboundError: 'WhatsApp delivery is still in progress' });
+  } finally {
+    release.resolve();
+    await original;
+  }
+  assert.equal(send.mock.callCount(), 1);
+});

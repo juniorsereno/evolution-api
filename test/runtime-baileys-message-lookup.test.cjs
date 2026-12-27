@@ -37,6 +37,10 @@ test('the Baileys lookup respects the direction of a saved message', async () =>
 
     await saveMessage(true, 'Outgoing');
     assert.deepEqual(await channel.getMessage({ ...key, fromMe: true }), { conversation: 'Outgoing' });
+    for (const remoteJid of ['12025550999@s.whatsapp.net', '123@g.us', 'status@broadcast']) {
+      assert.equal(await channel.getMessage({ ...key, remoteJid, fromMe: true }), undefined);
+    }
+    assert.deepEqual(await channel.getMessage({ ...key, remoteJid: '12025550123:2@s.whatsapp.net', fromMe: true }), { conversation: 'Outgoing' });
     assert.equal(await channel.getMessage({ id: 'missing', fromMe: true }), undefined);
   } finally {
     await prisma.instance.delete({ where: { id: instance.id } });

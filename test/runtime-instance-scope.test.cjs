@@ -62,7 +62,14 @@ test('runtime applies the configured token visibility to every instance listing'
     const result = await request(path, key);
     assert.equal(result.status, 200);
     assert.ok(result.body.length > 0);
-    for (const instance of result.body) assert.equal(Object.hasOwn(instance, 'token'), expected);
+    for (const instance of result.body) {
+      assert.equal(Object.hasOwn(instance, 'token'), expected);
+      assert.equal(Object.hasOwn(instance.Setting, 'wavoipToken'), expected);
+      if (!expected) {
+        assert.equal(instance.Chatwoot?.token, undefined);
+        assert.equal(instance.Proxy?.password, undefined);
+      }
+    }
   }
 });
 test('runtime creates from the validated body while ignoring an alternate query name',async()=>{
