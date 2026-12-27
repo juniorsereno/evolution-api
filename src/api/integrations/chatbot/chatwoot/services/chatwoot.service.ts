@@ -5,7 +5,7 @@ import { ChatwootDto } from '@api/integrations/chatbot/chatwoot/dto/chatwoot.dto
 import { postgresClient } from '@api/integrations/chatbot/chatwoot/libs/postgres.client';
 import { chatwootImport } from '@api/integrations/chatbot/chatwoot/utils/chatwoot-import-helper';
 import { phoneJid, prepareHistoryContacts } from '@api/integrations/chatbot/chatwoot/utils/history-contact';
-import { receivedContent } from '@api/integrations/chatbot/chatwoot/utils/received-content';
+import { allowRichMessage, receivedContent } from '@api/integrations/chatbot/chatwoot/utils/received-content';
 import { PrismaRepository } from '@api/repository/repository.service';
 import { CacheService } from '@api/services/cache.service';
 import { WAMonitoringService } from '@api/services/monitor.service';
@@ -2262,13 +2262,20 @@ export class ChatwootService {
       }
 
       if (event === 'messages.upsert' || event === 'send.message') {
-        this.logger.info(`[${event}] New message received - Instance: ${JSON.stringify(body, null, 2)}`);
         if (body.key.remoteJid === 'status@broadcast') {
           return;
         }
 
-        const content = receivedContent(normalizeMessageContent(body.message) ?? body.message);
-        body = { ...body, message: content, messageType: getContentType(content) ?? body.messageType };
+        const normalized = normalizeMessageContent(body.message) ?? body.message;
+        if (!normalized) return;
+        const content = receivedContent(normalized);
+        const converted = content !== normalized;
+        if (converted && (body.key.fromMe || !allowRichMessage(body.messageTimestamp))) return;
+        body = {
+          ...body,
+          message: content,
+          messageType: converted ? getContentType(content) : body.messageType,
+        };
 
         const originalMessage = await this.getConversationMessage(body.message);
         const bodyMessage = originalMessage
@@ -2282,11 +2289,14 @@ export class ChatwootService {
           return;
         }
 
-        const quotedId = body.contextInfo?.stanzaId || body.message?.contextInfo?.stanzaId;
+        const quotedId =
+          body.contextInfo?.stanzaId ||
+          body.message?.contextInfo?.stanzaId ||
+          (converted && content[body.messageType]?.contextInfo?.stanzaId);
 
         let quotedMsg = null;
 
-        if (quotedId)
+        if (quotedId && instance.instanceId)
           quotedMsg = await this.prismaRepository.message.findFirst({
             where: {
               instanceId: instance.instanceId,
@@ -2302,7 +2312,7 @@ export class ChatwootService {
 
         const isMedia = this.isMediaMessage(body.message);
 
-        const adsMessage = this.getAdsMessage(body);
+        const adsMessage = converted ? null : this.getAdsMessage(body);
 
         const reactionMessage = this.getReactionMessage(body.message);
         const isInteractiveButtonMessage = this.isInteractiveButtonMessage(body.messageType, body.message);
@@ -2478,7 +2488,7 @@ export class ChatwootService {
           return;
         }
 
-        const isAdsMessage = (adsMessage && adsMessage.title) || adsMessage.body || adsMessage.thumbnailUrl;
+        const isAdsMessage = adsMessage?.title || adsMessage?.body || adsMessage?.thumbnailUrl;
         if (isAdsMessage) {
           const imgBuffer = await axios.get(adsMessage.thumbnailUrl, { responseType: 'arraybuffer' });
 
@@ -2958,6 +2968,13 @@ export class ChatwootService {
           try {
             const key = message.key;
             if (!key || typeof key !== 'object' || Array.isArray(key) || typeof key.id !== 'string') continue;
+            if (
+              ['templateMessage', 'pollCreationMessage', 'pollCreationMessageV2', 'pollCreationMessageV3',
+                'pollUpdateMessage'].includes(message.messageType) &&
+              (key.fromMe || !allowRichMessage(message.messageTimestamp))
+            ) {
+              continue;
+            }
             if (isReactionRemoval(message.message)) {
               await this.prismaRepository.message.update({
                 where: { id: message.id },

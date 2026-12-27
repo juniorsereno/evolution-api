@@ -29,5 +29,8 @@
   "cw.message.sendError.attachment_upload": "No se pudo subir el archivo adjunto a WhatsApp.",
   "cw.message.sendError.attachment_prepare": "No se pudo preparar el archivo adjunto para WhatsApp.",
   "cw.message.sendError.send_unconfirmed": "No se pudo confirmar el envío de este mensaje por WhatsApp.",
-  "cw.message.edited": "Mensaje editado"
+  "cw.message.edited": "Mensaje editado",
+  "cw.received.buttons": "Botones",
+  "cw.received.poll": "Encuesta",
+  "cw.received.vote": "Voto en la encuesta"
 }

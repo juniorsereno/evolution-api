@@ -81,7 +81,7 @@ import { BadRequestException, InternalServerErrorException, NotFoundException } 
 import ffmpegPath from '@ffmpeg-installer/ffmpeg';
 import { Boom } from '@hapi/boom';
 import { createId as cuid } from '@paralleldrive/cuid2';
-import { Instance, Message } from '@prisma/client';
+import { Instance, Message, Prisma } from '@prisma/client';
 import { createJid } from '@utils/createJid';
 import { CredentialPersistence } from '@utils/credential-persistence';
 import { fetchLatestWaWebVersion } from '@utils/fetchLatestWaWebVersion';
@@ -444,7 +444,14 @@ export class BaileysStartupService extends ChannelStartupService {
       if (this.phoneNumber) {
         await delay(1000);
         if (!isCurrent()) return;
-        this.instance.qrcode.pairingCode = await this.client.requestPairingCode(this.phoneNumber);
+        let pairingCode: string | null = null;
+        try {
+          pairingCode = await client.requestPairingCode(this.phoneNumber);
+        } catch {
+          this.logger.warn({ event: 'whatsapp.pairing_code.unavailable', instanceName: this.instance.name });
+        }
+        if (!isCurrent()) return;
+        this.instance.qrcode.pairingCode = pairingCode;
       } else {
         this.instance.qrcode.pairingCode = null;
       }
@@ -605,35 +612,41 @@ export class BaileysStartupService extends ChannelStartupService {
   }
 
   private async getMessage(key: proto.IMessageKey, full = false) {
+    if (!key.id) return;
+
     try {
-      // Use raw SQL to avoid JSON path issues
-      const webMessageInfo = (await this.prismaRepository.$queryRaw`
+      const direction =
+        typeof key.fromMe === 'boolean' ? Prisma.sql`AND "key"->>'fromMe' = ${String(key.fromMe)}` : Prisma.empty;
+      const [storedMessage] = await this.prismaRepository.$queryRaw<proto.IWebMessageInfo[]>`
         SELECT * FROM "Message"
         WHERE "instanceId" = ${this.instanceId}
         AND "key"->>'id' = ${key.id}
-      `) as proto.IWebMessageInfo[];
+        ${direction}
+        LIMIT 1
+      `;
 
       if (full) {
-        return webMessageInfo[0];
+        return storedMessage;
       }
-      if (webMessageInfo[0].message?.pollCreationMessage) {
-        const messageSecretBase64 = webMessageInfo[0].message?.messageContextInfo?.messageSecret;
+      const message = storedMessage?.message;
+      if (message?.pollCreationMessage) {
+        const messageSecretBase64 = message.messageContextInfo?.messageSecret;
 
         if (typeof messageSecretBase64 === 'string') {
           const messageSecret = Buffer.from(messageSecretBase64, 'base64');
 
           const msg = {
             messageContextInfo: { messageSecret },
-            pollCreationMessage: webMessageInfo[0].message?.pollCreationMessage,
+            pollCreationMessage: message.pollCreationMessage,
           };
 
           return msg;
         }
       }
 
-      return webMessageInfo[0].message;
+      return message ?? undefined;
     } catch {
-      return { conversation: '' };
+      return undefined;
     }
   }
 
@@ -751,7 +764,7 @@ export class BaileysStartupService extends ChannelStartupService {
       },
       msgRetryCounterCache: this.msgRetryCounterCache,
       generateHighQualityLinkPreview: true,
-      getMessage: async (key) => (await this.getMessage(key)) as Promise<proto.IMessage>,
+      getMessage: async (key) => (await this.getMessage(key)) as proto.IMessage | undefined,
       ...browserOptions,
       markOnlineOnConnect: this.localSettings.alwaysOnline,
       retryRequestDelayMs: 350,
@@ -1489,6 +1502,15 @@ export class BaileysStartupService extends ChannelStartupService {
               { instanceName: this.instance.name, instanceId: this.instanceId },
               messageRaw,
             );
+
+            if (savedMessage) {
+              this.logger[chatwootSentMessage?.id ? 'info' : 'warn']({
+                event: chatwootSentMessage?.id ? 'chatwoot.inbound.linked' : 'chatwoot.inbound.pending',
+                instanceName: this.instance.name,
+                recordId: savedMessage.id,
+                messageType: savedMessage.messageType,
+              });
+            }
 
             if (chatwootSentMessage?.id) {
               messageRaw.chatwootMessageId = chatwootSentMessage.id;
