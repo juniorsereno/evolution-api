@@ -279,6 +279,9 @@ export class BaileysStartupService extends ChannelStartupService {
   private logoutTask?: Promise<void>;
   private removing = false;
   private closingConnection = false;
+  private reconnectTimer?: NodeJS.Timeout;
+  private reconnectGeneration = 0;
+  private pendingClose?: Promise<void>;
   private logBaileys = this.configService.get<Log>('LOG').BAILEYS;
   private eventProcessingQueue: Promise<void> = Promise.resolve();
   private readonly receiptService = new MessageReceiptService(
@@ -301,6 +304,7 @@ export class BaileysStartupService extends ChannelStartupService {
 
   public async logoutInstance() {
     if (this.logoutTask) return this.logoutTask;
+    this.cancelReconnect();
     this.endSession = true;
     this.stateConnection = { state: 'close' };
     this.logoutTask = this.closeSession();
@@ -319,6 +323,7 @@ export class BaileysStartupService extends ChannelStartupService {
   private async closeSession() {
     this.messageProcessor.onDestroy();
     await this.connectionTask?.catch(() => undefined);
+    await this.pendingClose;
     await this.eventProcessingQueue;
     await this.stopCredentialPersistence();
     try {
@@ -510,7 +515,8 @@ export class BaileysStartupService extends ChannelStartupService {
       const codesToNotReconnect = [DisconnectReason.loggedOut, DisconnectReason.forbidden, 402, 406];
       const shouldReconnect = !codesToNotReconnect.includes(statusCode);
       if (shouldReconnect) {
-        await this.reloadConnection();
+        this.cancelReconnect();
+        await this.reconnectAfterClose(this.reconnectGeneration, 0);
       } else {
         this.endSession = true;
         this.closingConnection = true;
@@ -553,6 +559,7 @@ export class BaileysStartupService extends ChannelStartupService {
     }
 
     if (connection === 'open') {
+      this.cancelReconnect();
       this.qrAttempt = undefined;
       this.instance.wuid = this.client.user.id.replace(/:\d+/, '');
       try {
@@ -837,6 +844,7 @@ export class BaileysStartupService extends ChannelStartupService {
 
   public async connectToWhatsapp(number?: string): Promise<WASocket> {
     if (this.removing || this.logoutTask || this.closingConnection) throw new Error('Session is closing');
+    this.cancelReconnect();
     this.endSession = false;
     return this.startConnection(number, true);
   }
@@ -847,6 +855,7 @@ export class BaileysStartupService extends ChannelStartupService {
     this.client = undefined;
     this.connectionTask = (async () => {
       previousClient?.end(new Error('Connection replaced'));
+      if (this.pendingClose) await this.pendingClose;
       if (loadConfiguration) {
         await Promise.all([this.loadChatwoot(), this.loadSettings(), this.loadWebhook(), this.loadProxy()]);
       }
@@ -869,7 +878,54 @@ export class BaileysStartupService extends ChannelStartupService {
 
   public async reloadConnection(): Promise<WASocket> {
     if (this.endSession || this.removing) throw new Error('Session is closing');
+    this.cancelReconnect();
     return this.startConnection(this.phoneNumber);
+  }
+
+  private cancelReconnect() {
+    this.reconnectGeneration++;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+  }
+
+  private async reconnectAfterClose(generation: number, attempt: number): Promise<void> {
+    const cancelled = () =>
+      generation !== this.reconnectGeneration || this.endSession || this.removing || this.logoutTask || this.closingConnection;
+    if (cancelled()) return;
+    try {
+      await this.startConnection(this.phoneNumber);
+    } catch {
+      // A failed socket constructor cannot emit another close event.
+      if (cancelled() || this.client || this.connectionTask) return;
+      const delay = [3000, 6000, 12000][attempt];
+      if (delay) {
+        this.logger.warn({ event: 'connection.retry', instanceId: this.instanceId, delay });
+        this.reconnectTimer = setTimeout(() => {
+          if (cancelled()) return;
+          this.reconnectTimer = undefined;
+          void this.reconnectAfterClose(generation, attempt + 1);
+        }, delay);
+        this.reconnectTimer.unref?.();
+        return;
+      }
+
+      this.stateConnection = { state: 'close' };
+      this.logger.error({ event: 'connection.retry.exhausted', instanceId: this.instanceId });
+      this.pendingClose = this.persistClosedConnection();
+      await this.pendingClose;
+      this.pendingClose = undefined;
+    }
+  }
+
+  private async persistClosedConnection(): Promise<void> {
+    try {
+      await this.prismaRepository.instance.update({
+        where: { id: this.instanceId },
+        data: { connectionStatus: 'close', disconnectionAt: new Date() },
+      });
+    } catch {
+      this.logger.error({ event: 'connection.retry.persistence.failed', instanceId: this.instanceId });
+    }
   }
 
   private readonly chatHandle = {
@@ -1749,8 +1805,6 @@ export class BaileysStartupService extends ChannelStartupService {
     'messages.update': async (args: { update: Partial<WAMessage>; key: WAMessageKey }[], settings: any) => {
       this.logger.verbose({ event: Events.MESSAGES_UPDATE, messageCount: args.length });
 
-      const readChatToUpdate: Record<string, true> = {}; // {remoteJid: true}
-
       for await (const { key, update } of args) {
         if (settings?.groupsIgnore && key.remoteJid?.includes('@g.us')) {
           continue;
@@ -1762,12 +1816,15 @@ export class BaileysStartupService extends ChannelStartupService {
           if (!update.pollUpdates && !update.message) continue;
         }
 
-        const updateKey = `${this.instance.id}_${key.id}_${update.status}`;
+        const deleted = update.message === null && update.status === undefined;
+        const mappedStatus = typeof update.status === 'number' ? status[update.status] : undefined;
+        if (!mappedStatus && !deleted && !update.message && !update.pollUpdates) continue;
+        const updateKind = deleted ? 'deleted' : update.pollUpdates ? 'poll' : update.message ? 'content' : 'status';
+        const updateKey = `${this.instance.id}_${key.id}_${updateKind}_${mappedStatus ?? ''}`;
 
         const cached = await this.baileysCache.get(updateKey);
 
         const secondsSinceEpoch = Math.floor(Date.now() / 1000);
-        console.log('CACHE:', { cached, updateKey, messageTimestamp: update.messageTimestamp, secondsSinceEpoch });
 
         if (
           (update.messageTimestamp && update.messageTimestamp === cached) ||
@@ -1802,7 +1859,7 @@ export class BaileysStartupService extends ChannelStartupService {
             remoteJid: key?.remoteJid,
             fromMe: key.fromMe,
             participant: key?.participant,
-            status: status[update.status] ?? 'SERVER_ACK',
+            ...(mappedStatus && !confirmedStatus ? { status: mappedStatus } : {}),
             pollUpdates,
             instanceId: this.instanceId,
           };
@@ -1839,11 +1896,11 @@ export class BaileysStartupService extends ChannelStartupService {
             message.messageId = findMessage.id;
           }
 
-          if (update.message === null && update.status === undefined) {
+          if (deleted) {
             this.sendDataWebhook(Events.MESSAGES_DELETE, { ...key, status: 'DELETED' });
 
-            if (this.configService.get<Database>('DATABASE').SAVE_DATA.MESSAGE_UPDATE)
-              await this.prismaRepository.messageUpdate.create({ data: message });
+            if (findMessage && configDatabaseData.MESSAGE_UPDATE)
+              await this.prismaRepository.messageUpdate.create({ data: { ...message, status: 'DELETED' } });
 
             if (this.configService.get<Chatwoot>('CHATWOOT').ENABLED && this.localChatwoot?.enabled) {
               this.chatwootService.eventWhatsapp(
@@ -1856,66 +1913,15 @@ export class BaileysStartupService extends ChannelStartupService {
             continue;
           }
 
-          if (
-            !confirmedStatus &&
-            findMessage &&
-            update.status !== undefined &&
-            status[update.status] !== findMessage.status
-          ) {
-            if (!key.fromMe && key.remoteJid) {
-              readChatToUpdate[key.remoteJid] = true;
-
-              const { remoteJid } = key;
-              const timestamp = findMessage.messageTimestamp;
-              const fromMe = key.fromMe.toString();
-              const messageKey = `${remoteJid}_${timestamp}_${fromMe}`;
-
-              const cachedTimestamp = await this.baileysCache.get(messageKey);
-
-              if (!cachedTimestamp) {
-                if (status[update.status] === status[4]) {
-                  await this.updateMessagesReadedByTimestamp(remoteJid, timestamp);
-                  await this.baileysCache.set(messageKey, true, this.MESSAGE_CACHE_TTL_SECONDS);
-                }
-
-                await this.prismaRepository.message.update({
-                  where: { id: findMessage.id },
-                  data: { status: status[update.status] },
-                });
-              } else {
-                this.logger.info('Ignoring duplicate read message update to avoid deadlock');
-              }
-            }
-          }
-
+          // Confirmations and unread counts belong to recordMessageReceipt alone.
           this.sendDataWebhook(Events.MESSAGES_UPDATE, message);
-
-          if (this.configService.get<Database>('DATABASE').SAVE_DATA.MESSAGE_UPDATE) {
+          if (findMessage && message.status && configDatabaseData.MESSAGE_UPDATE) {
             // eslint-disable-next-line @typescript-eslint/no-unused-vars
             const { message: _msg, ...messageData } = message;
             await this.prismaRepository.messageUpdate.create({ data: messageData });
           }
-
-          const existingChat = await this.prismaRepository.chat.findFirst({
-            where: { instanceId: this.instanceId, remoteJid: message.remoteJid },
-          });
-
-          if (existingChat) {
-            const chatToInsert = { remoteJid: message.remoteJid, instanceId: this.instanceId, unreadMessages: 0 };
-
-            this.sendDataWebhook(Events.CHATS_UPSERT, [chatToInsert]);
-            if (this.configService.get<Database>('DATABASE').SAVE_DATA.CHATS) {
-              try {
-                await this.prismaRepository.chat.update({ where: { id: existingChat.id }, data: chatToInsert });
-              } catch {
-                this.logger.verbose('Chat insert record ignored');
-              }
-            }
-          }
         }
       }
-
-      await Promise.all(Object.keys(readChatToUpdate).map((remoteJid) => this.updateChatUnreadMessages(remoteJid)));
     },
   };
 
