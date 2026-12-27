@@ -333,3 +333,28 @@ test('live template preserves a group participant and never executes a button', 
   assert.match(lastPostedBody.content, /Synthetic.*Aviso.*Recebido/s);
   assert.doesNotMatch(lastPostedBody.content, /hidden/);
 });
+
+test('button replies have an independent rollout cutoff and pending delivery is idempotent',async()=>{
+  process.env.CHATWOOT_BUTTON_MESSAGES_SINCE='1700000000';
+  try {
+    const service=subject();
+    for(const stamp of [1699999999,1700000000]){
+      const row=await pending(service,'button-'+stamp,phone);
+      await prisma.message.update({where:{id:row.id},data:{messageTimestamp:stamp,messageType:'buttonsResponseMessage',
+        message:{buttonsResponseMessage:{selectedDisplayText:'Confirmar',selectedButtonId:'hidden'}}}});
+    }
+    await service.replayPendingMessages(scope());
+    await subject().replayPendingMessages(scope());
+    assert.equal(posts,1);
+    assert.equal(lastPostedBody.content,'Confirmar');
+    assert.equal(await prisma.message.count({where:{instanceId:instance.id,chatwootDeliveryPending:true}}),1);
+  } finally { delete process.env.CHATWOOT_BUTTON_MESSAGES_SINCE; }
+});
+
+test('group labels distinguish LIDs from phone numbers and tolerate absent metadata',()=>{
+ const {groupContent}=require('../dist/api/integrations/chatbot/chatwoot/utils/group-sender');
+ assert.equal(groupContent({participant:'12025550123@lid'},'Ana','Aviso'),'**Ana:**\n\nAviso');
+ assert.equal(groupContent({},undefined,'Arquivo'),'Arquivo');
+ assert.equal(groupContent({participant:'1@s.whatsapp.net'},undefined,'Aviso'),'Aviso');
+ assert.match(groupContent({participant:'100@lid',participantAlt:'12025550123:2@s.whatsapp.net'},'Ana','Aviso'),/\+1.*Ana.*Aviso/s);
+});

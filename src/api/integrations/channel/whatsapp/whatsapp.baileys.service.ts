@@ -625,6 +625,14 @@ export class BaileysStartupService extends ChannelStartupService {
         LIMIT 1
       `;
 
+      if (key.remoteJid && storedMessage) {
+        const saved = storedMessage.key as ExtendedIMessageKey;
+        const destination = jidNormalizedUser(key.remoteJid);
+        if (!destination || ![saved.remoteJid, saved.remoteJidAlt].some((jid) => jid && jidNormalizedUser(jid) === destination)) {
+          return;
+        }
+      }
+
       if (full) {
         return storedMessage;
       }
@@ -3262,7 +3270,15 @@ export class BaileysStartupService extends ChannelStartupService {
 
     if (file) mediaData.media = file.buffer.toString('base64');
 
-    const generate = await this.prepareMediaMessage(mediaData, origin.kind);
+    const generate = await this.prepareMediaMessage(mediaData, origin.kind).catch(async (error) => {
+      if (origin.kind !== 'chatwoot' || !isChatwootSendError(error)) throw error;
+      const { reason, upstreamStatus } = describeChatwootSendError(error);
+      if (reason !== 'attachment_download' || upstreamStatus !== 404) throw error;
+
+      // Retry only preparation, before recording an origin or relaying anything to WhatsApp.
+      await new Promise((resolve) => setTimeout(resolve, 750));
+      return this.prepareMediaMessage(mediaData, origin.kind);
+    });
 
     const mediaSent = await this.sendMessageWithTyping(
       data.number,

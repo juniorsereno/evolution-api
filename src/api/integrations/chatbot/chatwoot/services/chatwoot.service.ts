@@ -4,6 +4,8 @@ import { ChatwootSendError, describeChatwootSendError } from '@api/integrations/
 import { ChatwootDto } from '@api/integrations/chatbot/chatwoot/dto/chatwoot.dto';
 import { postgresClient } from '@api/integrations/chatbot/chatwoot/libs/postgres.client';
 import { chatwootImport } from '@api/integrations/chatbot/chatwoot/utils/chatwoot-import-helper';
+import { groupContent, groupSender } from '@api/integrations/chatbot/chatwoot/utils/group-sender';
+import { isButtonType } from '@api/integrations/chatbot/chatwoot/utils/received-buttons';
 import { phoneJid, prepareHistoryContacts } from '@api/integrations/chatbot/chatwoot/utils/history-contact';
 import { allowRichMessage, receivedContent } from '@api/integrations/chatbot/chatwoot/utils/received-content';
 import { PrismaRepository } from '@api/repository/repository.service';
@@ -29,7 +31,6 @@ import { createHash } from 'crypto';
 import dayjs from 'dayjs';
 import FormData from 'form-data';
 import { Jimp, JimpMime } from 'jimp';
-import { parsePhoneNumberFromString } from 'libphonenumber-js';
 import Long from 'long';
 import mimeTypes from 'mime-types';
 import path from 'path';
@@ -38,6 +39,7 @@ import { Readable } from 'stream';
 import { isReactionRemoval } from '../utils/reaction-removal';
 
 interface ChatwootMessage {
+  accountId?: string;
   messageId?: number;
   inboxId?: number;
   conversationId?: number;
@@ -51,6 +53,8 @@ export type HistoryImportStatus =
   | { stage: 'failed' };
 
 export class ChatwootService {
+  // A single socket owner handles all sends for one instance, across webhook handlers.
+  private static readonly inFlightOutbound = new Set<string>();
   private readonly logger = new Logger('ChatwootService');
 
   // Lock polling delay
@@ -680,7 +684,6 @@ export class ChatwootService {
   }
 
   public async createConversation(instance: InstanceDto, body: any) {
-    const isLid = body.key.addressingMode === 'lid';
     const isGroup = body.key.remoteJid.endsWith('@g.us');
     const phoneNumber = await this.resolveChatJid(instance, body.key);
     if (!phoneNumber) {
@@ -791,36 +794,17 @@ export class ChatwootService {
           const group = await this.waMonitor.waInstances[instance.instanceName].client.groupMetadata(chatId);
           this.logger.verbose(`Group metadata: JID:${group.JID} - Subject:${group?.subject || group?.Name}`);
 
-          const participantJid = isLid && !body.key.fromMe ? body.key.participantAlt : body.key.participant;
           nameContact = `${group.subject} (GROUP)`;
-
-          const picture_url = await this.waMonitor.waInstances[instance.instanceName].profilePicture(
-            participantJid.split('@')[0],
-          );
-          this.logger.verbose(`Participant profile picture URL: ${JSON.stringify(picture_url)}`);
-
-          const findParticipant = await this.findContact(instance, participantJid.split('@')[0]);
-
-          if (findParticipant) {
-            this.logger.verbose(
-              `Found participant: ID:${findParticipant.id} - Name: ${findParticipant.name} - identifier: ${findParticipant.identifier}`,
-            );
-            if (!findParticipant.name || findParticipant.name === chatId) {
-              await this.updateContact(instance, findParticipant.id, {
-                name: body.pushName,
-                avatar_url: picture_url.profilePictureUrl || null,
-              });
+          const participant = groupSender(body.key, body.pushName);
+          if (participant.number && participant.jid) {
+            const picture = await this.waMonitor.waInstances[instance.instanceName].profilePicture(participant.number);
+            const contact = await this.findContact(instance, participant.number);
+            if (!contact) {
+              await this.createContact(instance, participant.number, filterInbox.id, false, body.pushName,
+                picture?.profilePictureUrl || null, participant.jid);
+            } else if (!contact.name || contact.name === chatId) {
+              await this.updateContact(instance, contact.id, { name: body.pushName, avatar_url: picture?.profilePictureUrl || null });
             }
-          } else {
-            await this.createContact(
-              instance,
-              participantJid.split('@')[0].split(':')[0],
-              filterInbox.id,
-              false,
-              body.pushName,
-              picture_url.profilePictureUrl || null,
-              participantJid,
-            );
           }
         }
 
@@ -1306,8 +1290,11 @@ export class ChatwootService {
       fileName = decodeURIComponent(parts[parts.length - 1]);
 
       try {
-        const response = await axios.get(media, {
-          responseType: 'arraybuffer',
+        const download = () => axios.get(media, { responseType: 'arraybuffer', timeout: 60_000 });
+        const response = await download().catch(async (error) => {
+          if (origin.kind !== 'chatwoot' || !axios.isAxiosError(error) || error.response?.status !== 404) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 750));
+          return download();
         });
         const contentType = response.headers['content-type'];
         if (typeof contentType !== 'string') throw new Error('Media response is missing a valid Content-Type.');
@@ -1411,6 +1398,14 @@ export class ChatwootService {
       !skipDelivery &&
       !(typeof sourceId === 'string' && sourceId.startsWith('WAID:')) &&
       chatId !== '123456';
+    const outboundKey = isOutbound && body.id && body.inbox?.id
+      ? JSON.stringify([instance.instanceName, body.inbox.id, body.id])
+      : undefined;
+    if (outboundKey && ChatwootService.inFlightOutbound.has(outboundKey)) {
+      return { outboundError: 'WhatsApp delivery is still in progress' };
+    }
+    if (outboundKey) ChatwootService.inFlightOutbound.add(outboundKey);
+
     let sendConfirmed = false;
     let provider: ChatwootModel | null = null;
 
@@ -1568,7 +1563,34 @@ export class ChatwootService {
           conversationId: conversation.id,
           expectedParts: Math.max(attachmentUrls.length, 1),
         };
+        if (body.evolution_retry === true) {
+          if (
+            !provider.enabled ||
+            String(body.account?.id) !== provider.accountId ||
+            !Number.isSafeInteger(origin.messageId) ||
+            !Number.isSafeInteger(origin.inboxId) ||
+            !Number.isSafeInteger(origin.conversationId) ||
+            sourceId ||
+            body.status !== 'failed' ||
+            body.content_attributes?.deleted
+          ) {
+            return { outboundError: 'Invalid Evolution retry' };
+          }
+          // Origins are written before relay. Even one part makes the outcome ambiguous.
+          const previous = await this.prismaRepository.messageOrigin.findFirst({
+            where: {
+              instanceId: instance.instanceId,
+              chatwootAccountId: origin.accountId,
+              chatwootMessageId: origin.messageId,
+              chatwootInboxId: origin.inboxId,
+            },
+            select: { messageId: true },
+          });
+          if (previous) return { outboundError: 'Previous WhatsApp send requires reconciliation' };
+        }
+
         const mapping: ChatwootMessage = {
+          accountId: origin.accountId,
           messageId: origin.messageId,
           inboxId: origin.inboxId,
           conversationId: origin.conversationId,
@@ -1708,6 +1730,8 @@ export class ChatwootService {
 
       this.logger.error(error);
       return { message: 'bot' };
+    } finally {
+      if (outboundKey) ChatwootService.inFlightOutbound.delete(outboundKey);
     }
   }
 
@@ -1741,7 +1765,12 @@ export class ChatwootService {
 
     if (this.isImportHistoryAvailable()) {
       try {
-        await chatwootImport.updateMessageSourceID(chatwootMessageIds.messageId, key.id);
+        await chatwootImport.updateMessageSourceID(
+          chatwootMessageIds.messageId,
+          key.id,
+          chatwootMessageIds.accountId,
+          chatwootMessageIds.inboxId,
+        );
       } catch (error) {
         this.logger.error(`Error updating Chatwoot message source ID: ${error}`);
       }
@@ -2270,7 +2299,7 @@ export class ChatwootService {
         if (!normalized) return;
         const content = receivedContent(normalized);
         const converted = content !== normalized;
-        if (converted && (body.key.fromMe || !allowRichMessage(body.messageTimestamp))) return;
+        if (converted && (body.key.fromMe || !allowRichMessage(body.messageTimestamp, getContentType(normalized)))) return;
         body = {
           ...body,
           message: content,
@@ -2361,24 +2390,8 @@ export class ChatwootService {
           fileStream.push(null);
 
           if (body.key.remoteJid.includes('@g.us')) {
-            const participantName = body.pushName;
-            const rawPhoneNumber =
-              body.key.addressingMode === 'lid' && !body.key.fromMe && body.key.participantAlt
-                ? body.key.participantAlt.split('@')[0].split(':')[0]
-                : body.key.participant.split('@')[0].split(':')[0];
-            const formattedPhoneNumber = parsePhoneNumberFromString(`+${rawPhoneNumber}`).formatInternational();
-
-            let content: string;
-
-            if (!body.key.fromMe) {
-              content = bodyMessage
-                ? `**${formattedPhoneNumber} - ${participantName}:**\n\n${bodyMessage}`
-                : `**${formattedPhoneNumber} - ${participantName}:**`;
-            } else {
-              content = bodyMessage || '';
-            }
-
-            const send = await this.sendData(
+            const content = groupContent(body.key, body.pushName, bodyMessage);
+          const send = await this.sendData(
               getConversation,
               fileStream,
               nameFile,
@@ -2446,13 +2459,16 @@ export class ChatwootService {
 
         if (isInteractiveButtonMessage) {
           const buttons = body.message.interactiveMessage.nativeFlowMessage.buttons;
-          this.logger.info('is Interactive Button Message: ' + JSON.stringify(buttons));
 
           for (const button of buttons) {
-            const buttonParams = JSON.parse(button.buttonParamsJson);
-            const paymentSettings = buttonParams.payment_settings;
-
-            if (button.name === 'payment_info' && paymentSettings[0].type === 'pix_static_code') {
+            if (button.name !== 'payment_info') continue;
+            let paymentSettings;
+            try {
+              paymentSettings = JSON.parse(button.buttonParamsJson)?.payment_settings;
+            } catch {
+              continue;
+            }
+            if (paymentSettings?.[0]?.type === 'pix_static_code' && typeof paymentSettings[0].pix_static_code?.key === 'string') {
               const pixSettings = paymentSettings[0].pix_static_code;
               const pixKeyType = (() => {
                 switch (pixSettings.key_type) {
@@ -2547,21 +2563,7 @@ export class ChatwootService {
         }
 
         if (body.key.remoteJid.includes('@g.us')) {
-          const participantName = body.pushName;
-          const rawPhoneNumber =
-            body.key.addressingMode === 'lid' && !body.key.fromMe && body.key.participantAlt
-              ? body.key.participantAlt.split('@')[0].split(':')[0]
-              : body.key.participant.split('@')[0].split(':')[0];
-          const formattedPhoneNumber = parsePhoneNumberFromString(`+${rawPhoneNumber}`).formatInternational();
-
-          let content: string;
-
-          if (!body.key.fromMe) {
-            content = `**${formattedPhoneNumber} - ${participantName}:**\n\n${bodyMessage}`;
-          } else {
-            content = `${bodyMessage}`;
-          }
-
+          const content = groupContent(body.key, body.pushName, bodyMessage);
           const send = await this.createMessage(
             instance,
             getConversation,
@@ -2969,9 +2971,9 @@ export class ChatwootService {
             const key = message.key;
             if (!key || typeof key !== 'object' || Array.isArray(key) || typeof key.id !== 'string') continue;
             if (
-              ['templateMessage', 'pollCreationMessage', 'pollCreationMessageV2', 'pollCreationMessageV3',
-                'pollUpdateMessage'].includes(message.messageType) &&
-              (key.fromMe || !allowRichMessage(message.messageTimestamp))
+              (isButtonType(message.messageType) || ['templateMessage', 'pollCreationMessage', 'pollCreationMessageV2', 'pollCreationMessageV3',
+                'pollUpdateMessage'].includes(message.messageType)) &&
+              (key.fromMe || !allowRichMessage(message.messageTimestamp, message.messageType))
             ) {
               continue;
             }

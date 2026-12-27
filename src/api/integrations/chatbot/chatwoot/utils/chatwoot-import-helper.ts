@@ -693,12 +693,14 @@ class ChatwootImport {
     return this.isGroup(remoteJid) || remoteJid === 'status@broadcast' || remoteJid === '0@s.whatsapp.net';
   }
 
-  public updateMessageSourceID(messageId: string | number, sourceId: string) {
+  public updateMessageSourceID(messageId: string | number, sourceId: string, accountId: string, inboxId: number) {
     const pgClient = postgresClient.getChatwootConnection();
 
-    const sql = `UPDATE messages SET source_id = $1, status = 0, created_at = NOW(), updated_at = NOW() WHERE id = $2;`;
+    const sql = `UPDATE messages SET source_id = $1, updated_at = NOW()
+                 WHERE id = $2 AND account_id = $3 AND inbox_id = $4
+                   AND message_type = 1 AND (source_id IS NULL OR source_id = '');`;
 
-    return pgClient.query(sql, [`WAID:${sourceId}`, messageId]);
+    return pgClient.query(sql, [`WAID:${sourceId}`, messageId, accountId, inboxId]);
   }
 }
 

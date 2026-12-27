@@ -1,12 +1,16 @@
 import i18next from '@utils/i18n';
 import { proto } from 'baileys';
 
+import { isButtonType, receivedButtons } from './received-buttons';
+
 // Keep labels literal: received button text must not manufacture Markdown links or HTML.
 function literal(value: string | null | undefined): string {
   return (typeof value === 'string' ? value : '').replace(/[\\`[\]<>]/g, '\\$&');
 }
 
 export function receivedContent(message: proto.IMessage): proto.IMessage {
+  const convertedButtons = receivedButtons(message, literal);
+  if (convertedButtons) return convertedButtons;
   const template = message?.templateMessage;
   const hydrated = template?.hydratedTemplate ?? template?.hydratedFourRowTemplate;
   if (hydrated) {
@@ -96,8 +100,8 @@ export function receivedContent(message: proto.IMessage): proto.IMessage {
 }
 
 // The cutoff stays fixed across restarts. Older records remain available for a separate historical import.
-export function allowRichMessage(timestamp: unknown): boolean {
-  const start = Number(process.env.CHATWOOT_RICH_MESSAGES_SINCE);
+export function allowRichMessage(timestamp: unknown, type = ''): boolean {
+  const start = Number(isButtonType(type) ? process.env.CHATWOOT_BUTTON_MESSAGES_SINCE : process.env.CHATWOOT_RICH_MESSAGES_SINCE);
   const sent = Number(timestamp);
   return Number.isSafeInteger(start) && start > 0 && Number.isSafeInteger(sent) && sent >= start;
 }

@@ -77,7 +77,7 @@
     "amqplib": "^0.10.5",
     "audio-decode": "^2.2.3",
     "axios": "^1.7.9",
-    "baileys": "github:juniorsereno/Baileys#f8c82784a94cdf23c371b0e707aac5e4fb77a0c5",
+    "baileys": "github:juniorsereno/Baileys#68bcfd9f32b36d5601acfec6b9d7074871e70c38",
     "class-validator": "^0.14.1",
     "compression": "^1.7.5",
     "cors": "^2.8.5",

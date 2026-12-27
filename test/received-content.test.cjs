@@ -23,3 +23,18 @@ test('display headers support English and Brazilian Portuguese',async()=>{
   assert.ok(receivedContent({pollCreationMessageV3:{name:'Pergunta',options:[{optionName:'Sim'}]}}).extendedTextMessage.text.includes(poll));
  }
 });
+
+test('interactive buttons preserve visible text and media without exposing identifiers or invoking actions',()=>{
+ const interactiveMessage={header:{title:'Título',documentMessage:{fileName:'doc.pdf'}},body:{text:'Aviso'},nativeFlowMessage:{buttons:[
+  {buttonParamsJson:'invalid'}, {buttonParamsJson:JSON.stringify({display_text:'<Confirmar>',id:'private'})}
+ ]}};
+ const doc=receivedContent({interactiveMessage}).documentMessage;
+ assert.equal(doc.fileName,'doc.pdf');
+ assert.equal(doc.caption,'Título\nAviso\n\\<Confirmar\\>');
+ const pix={interactiveMessage:{...interactiveMessage,nativeFlowMessage:{buttons:[...interactiveMessage.nativeFlowMessage.buttons,{name:'payment_info'}]}}};
+ assert.equal(receivedContent(pix),pix);
+ const incomplete={templateButtonReplyMessage:{selectedId:'internal'}};
+ assert.equal(receivedContent(incomplete),incomplete);
+ const parsed=receivedContent({interactiveResponseMessage:{body:{text:'Opção'},nativeFlowResponseMessage:{paramsJson:'{"id":123}'}}});
+ assert.equal(parsed.extendedTextMessage.text,'Opção');
+});
