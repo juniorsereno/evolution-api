@@ -389,3 +389,14 @@ test('an expired document stays pending without blocking new downloads or retryi
   assert.equal((await prisma.message.findUnique({where:{id:old.id}})).chatwootDeliveryPending, false);
   assert.equal(attempts.length, 2);
 });
+
+test('an unavailable ad preview cannot discard the incoming text or produce a second message',async()=>{
+ const s=subject();
+ const msg=data('ad-preview',phone);
+ msg.messageType='extendedTextMessage';
+ msg.contextInfo={externalAdReply:{title:'Campanha',body:'Detalhes',sourceUrl:'https://example.invalid/info'}};
+ msg.message={extendedTextMessage:{text:'Texto do cliente',contextInfo:msg.contextInfo}};
+ await s.eventWhatsapp('messages.upsert',scope(),msg);
+ assert.equal(posts,1);
+ assert.match(lastPostedBody.content,/Texto do cliente.*Campanha.*Detalhes/s);
+});

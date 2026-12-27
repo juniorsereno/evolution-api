@@ -85,6 +85,8 @@ import { Instance, Message, Prisma } from '@prisma/client';
 import { createJid } from '@utils/createJid';
 import { CredentialPersistence } from '@utils/credential-persistence';
 import { fetchLatestWaWebVersion } from '@utils/fetchLatestWaWebVersion';
+import { downloadAttachment } from '@utils/downloadAttachment';
+import { publicHttpAgents } from '@utils/outboundAddress';
 import { makeProxyAgent, makeProxyAgentUndici } from '@utils/makeProxyAgent';
 import { getOnWhatsappCache, saveOnWhatsappCache } from '@utils/onWhatsappCache';
 import { status } from '@utils/renderStatus';
@@ -1072,7 +1074,7 @@ export class BaileysStartupService extends ChannelStartupService {
         this.localChatwoot.importMessages;
       try {
         if (syncType === proto.HistorySync.HistorySyncType.ON_DEMAND) {
-          console.log('received on-demand history sync, messages=', messages);
+          console.log('received on-demand history sync, message count=', messages.length);
         }
         console.log(
           `recv ${chats.length} chats, ${contacts.length} contacts, ${messages.length} msgs (is latest: ${isLatest}, progress: ${progress}%), type: ${syncType}`,
@@ -1240,23 +1242,18 @@ export class BaileysStartupService extends ChannelStartupService {
               ].some((err) => param?.includes?.(err)),
             )
           ) {
-            this.logger.warn(`Message ignored with messageStubParameters: ${JSON.stringify(received, null, 2)}`);
+            this.logger.warn('Message ignored with messageStubParameters');
             continue;
           }
           if (received.message?.conversation || received.message?.extendedTextMessage?.text) {
             const text = received.message?.conversation || received.message?.extendedTextMessage?.text;
 
             if (text == 'requestPlaceholder' && !requestId) {
-              const messageId = await this.client.requestPlaceholderResend(received.key);
-
-              console.log('requested placeholder resync, id=', messageId);
-            } else if (requestId) {
-              console.log('Message received from phone, id=', requestId, received);
+              await this.client.requestPlaceholderResend(received.key);
             }
 
             if (text == 'onDemandHistSync') {
-              const messageId = await this.client.fetchMessageHistory(50, received.key, received.messageTimestamp!);
-              console.log('requested on-demand sync, id=', messageId);
+              await this.client.fetchMessageHistory(50, received.key, received.messageTimestamp!);
             }
           }
 
@@ -1357,7 +1354,7 @@ export class BaileysStartupService extends ChannelStartupService {
                   data: { name: received.pushName },
                 });
               } catch {
-                console.log(`Chat insert record ignored: ${received.key.remoteJid} - ${this.instanceId}`);
+                this.logger.verbose('Chat insert record ignored');
               }
             }
           }
@@ -1560,21 +1557,18 @@ export class BaileysStartupService extends ChannelStartupService {
             if (!cachedTimestamp) {
               if (!received.key.fromMe) {
                 if (msg.status === status[3]) {
-                  this.logger.log(`Update not read messages ${remoteJid}`);
                   await this.updateChatUnreadMessages(remoteJid);
                 } else if (msg.status === status[4]) {
-                  this.logger.log(`Update readed messages ${remoteJid} - ${timestamp}`);
                   await this.updateMessagesReadedByTimestamp(remoteJid, timestamp);
                 }
               } else {
                 // is send message by me
-                this.logger.log(`Update readed messages ${remoteJid} - ${timestamp}`);
                 await this.updateMessagesReadedByTimestamp(remoteJid, timestamp);
               }
 
               await this.baileysCache.set(messageKey, true, this.MESSAGE_CACHE_TTL_SECONDS);
             } else {
-              this.logger.info(`Update readed messages duplicated ignored [avoid deadlock]: ${messageKey}`);
+              this.logger.info('Ignoring duplicate read message update to avoid deadlock');
             }
 
             if (isMedia) {
@@ -1665,13 +1659,13 @@ export class BaileysStartupService extends ChannelStartupService {
             }
           }
 
-          this.logger.verbose(messageRaw);
+          const { messageType, key } = messageRaw;
+          this.logger.verbose({ event: Events.MESSAGES_UPSERT, messageType, fromMe: key.fromMe === true });
 
           sendTelemetry(`received.message.${messageRaw.messageType ?? 'unknown'}`);
           if (messageRaw.key.remoteJid?.includes('@lid') && messageRaw.key.remoteJidAlt) {
             messageRaw.key.remoteJid = messageRaw.key.remoteJidAlt;
           }
-          console.log(messageRaw);
 
           this.sendDataWebhook(Events.MESSAGES_UPSERT, messageRaw);
 
@@ -1753,7 +1747,7 @@ export class BaileysStartupService extends ChannelStartupService {
     },
 
     'messages.update': async (args: { update: Partial<WAMessage>; key: WAMessageKey }[], settings: any) => {
-      this.logger.verbose(`Update messages ${JSON.stringify(args, undefined, 2)}`);
+      this.logger.verbose({ event: Events.MESSAGES_UPDATE, messageCount: args.length });
 
       const readChatToUpdate: Record<string, true> = {}; // {remoteJid: true}
 
@@ -1880,7 +1874,6 @@ export class BaileysStartupService extends ChannelStartupService {
 
               if (!cachedTimestamp) {
                 if (status[update.status] === status[4]) {
-                  this.logger.log(`Update as read in message.update ${remoteJid} - ${timestamp}`);
                   await this.updateMessagesReadedByTimestamp(remoteJid, timestamp);
                   await this.baileysCache.set(messageKey, true, this.MESSAGE_CACHE_TTL_SECONDS);
                 }
@@ -1890,9 +1883,7 @@ export class BaileysStartupService extends ChannelStartupService {
                   data: { status: status[update.status] },
                 });
               } else {
-                this.logger.info(
-                  `Update readed messages duplicated ignored in message.update [avoid deadlock]: ${messageKey}`,
-                );
+                this.logger.info('Ignoring duplicate read message update to avoid deadlock');
               }
             }
           }
@@ -1917,7 +1908,7 @@ export class BaileysStartupService extends ChannelStartupService {
               try {
                 await this.prismaRepository.chat.update({ where: { id: existingChat.id }, data: chatToInsert });
               } catch {
-                console.log(`Chat insert record ignored: ${chatToInsert.remoteJid} - ${chatToInsert.instanceId}`);
+                this.logger.verbose('Chat insert record ignored');
               }
             }
           }
@@ -2572,12 +2563,11 @@ export class BaileysStartupService extends ChannelStartupService {
       throw error;
     }
 
-    this.logger.verbose(`Sending message to ${sender}`);
     stage = 'relay';
 
     try {
       if (options?.delay > 0) {
-        this.logger.verbose(`Typing for ${options.delay}ms to ${sender}`);
+        this.logger.verbose(`Typing for ${options.delay}ms`);
         try {
           await this.sendTypingPresence(sender, options.delay, (options.presence as WAPresence) ?? 'composing');
         } catch (error) {
@@ -2815,7 +2805,7 @@ export class BaileysStartupService extends ChannelStartupService {
         }
       }
 
-      this.logger.verbose(messageSent);
+      this.logger.verbose({ event: Events.SEND_MESSAGE, fromMe: messageRaw.key.fromMe === true });
 
       this.sendDataWebhook(Events.SEND_MESSAGE, messageRaw);
 
@@ -2981,14 +2971,14 @@ export class BaileysStartupService extends ChannelStartupService {
     }
     if (status.type === 'image') {
       return {
-        content: { image: { url: status.content }, caption: status.caption },
+        content: { image: await this.downloadMediaBuffer(status.content), caption: status.caption },
         option: { statusJidList: status.statusJidList },
       };
     }
 
     if (status.type === 'video') {
       return {
-        content: { video: { url: status.content }, caption: status.caption },
+        content: { video: await this.downloadMediaBuffer(status.content), caption: status.caption },
         option: { statusJidList: status.statusJidList },
       };
     }
@@ -3022,6 +3012,12 @@ export class BaileysStartupService extends ChannelStartupService {
     return statusSent;
   }
 
+  private async downloadMediaBuffer(url: string): Promise<Buffer> {
+    if (!isURL(url)) return Buffer.from(url, 'base64');
+    const response = await downloadAttachment(url, 'arraybuffer');
+    return Buffer.from(response.data);
+  }
+
   private async prepareMediaMessage(mediaMessage: MediaMessage, origin: OutboundOrigin['kind'] = 'api') {
     try {
       const type = mediaMessage.mediatype === 'ptv' ? 'video' : mediaMessage.mediatype;
@@ -3045,7 +3041,7 @@ export class BaileysStartupService extends ChannelStartupService {
             };
           }
 
-          const response = await axios.get(mediaMessage.media, config);
+          const response = await downloadAttachment(mediaMessage.media, 'arraybuffer', origin === 'chatwoot', config);
           imageBuffer = Buffer.from(response.data, 'binary');
         } else {
           imageBuffer = Buffer.from(mediaMessage.media, 'base64');
@@ -3056,7 +3052,7 @@ export class BaileysStartupService extends ChannelStartupService {
         mediaMessage.mimetype = 'image/jpeg';
       } else {
         mediaInput = isURL(mediaMessage.media)
-          ? { url: mediaMessage.media }
+          ? { stream: (await downloadAttachment(mediaMessage.media, 'stream', origin === 'chatwoot')).data }
           : Buffer.from(mediaMessage.media, 'base64');
       }
 
@@ -3106,7 +3102,7 @@ export class BaileysStartupService extends ChannelStartupService {
             };
           }
 
-          const response = await axios.get(mediaMessage.media, config);
+          const response = await downloadAttachment(mediaMessage.media, 'arraybuffer', origin === 'chatwoot', config);
 
           const contentType = response.headers['content-type'];
           if (typeof contentType !== 'string') throw new Error('Media response is missing a valid Content-Type.');
@@ -3188,7 +3184,7 @@ export class BaileysStartupService extends ChannelStartupService {
         parsedURL.searchParams.set('timestamp', timestamp.toString());
         const url = parsedURL.toString();
 
-        let config: any = { responseType: 'arraybuffer' };
+        let config: any = { responseType: 'arraybuffer', ...publicHttpAgents() };
 
         if (this.localProxy?.enabled) {
           config = {
@@ -3332,7 +3328,7 @@ export class BaileysStartupService extends ChannelStartupService {
     let inputStream: PassThrough;
 
     if (isURL(audio)) {
-      const response = await axios.get(audio, { responseType: 'stream' });
+      const response = await downloadAttachment(audio, 'stream');
       inputStream = response.data;
     } else {
       const audioBuffer = Buffer.from(audio, 'base64');
@@ -3426,7 +3422,7 @@ export class BaileysStartupService extends ChannelStartupService {
         parsedURL.searchParams.set('timestamp', timestamp.toString());
         const url = parsedURL.toString();
 
-        const config: any = { responseType: 'stream' };
+        const config: any = { responseType: 'stream', ...publicHttpAgents() };
 
         const response = await axios.get(url, config);
         inputAudioStream = response.data.pipe(new PassThrough());
@@ -3519,7 +3515,10 @@ export class BaileysStartupService extends ChannelStartupService {
     }
 
     if (data?.encoding) {
-      const convert = await this.processAudio(mediaData.audio);
+      const audio = origin.kind === 'chatwoot' && isURL(mediaData.audio)
+        ? Buffer.from((await downloadAttachment(mediaData.audio, 'arraybuffer', true)).data).toString('base64')
+        : mediaData.audio;
+      const convert = await this.processAudio(audio);
 
       if (Buffer.isBuffer(convert)) {
         const result = this.sendMessageWithTyping<AnyMessageContent>(
@@ -3539,7 +3538,7 @@ export class BaileysStartupService extends ChannelStartupService {
     return await this.sendMessageWithTyping<AnyMessageContent>(
       data.number,
       {
-        audio: isURL(data.audio) ? { url: data.audio } : Buffer.from(data.audio, 'base64'),
+        audio: await this.downloadMediaBuffer(mediaData.audio),
         ptt: true,
         mimetype: 'audio/ogg; codecs=opus',
       },
@@ -3875,7 +3874,6 @@ export class BaileysStartupService extends ChannelStartupService {
         const cached = cachedNumbers.find((cached) => cached.jidOptions.includes(user.jid.replace('+', '')));
 
         if (cached) {
-          this.logger.verbose(`Number ${user.number} found in cache`);
           return new OnWhatsAppDto(
             cached.remoteJid,
             true,
@@ -4380,7 +4378,7 @@ export class BaileysStartupService extends ChannelStartupService {
         parsedURL.searchParams.set('timestamp', timestamp.toString());
         const url = parsedURL.toString();
 
-        let config: any = { responseType: 'arraybuffer' };
+        let config: any = { responseType: 'arraybuffer', ...publicHttpAgents() };
 
         if (this.localProxy?.enabled) {
           config = {
@@ -4624,7 +4622,6 @@ export class BaileysStartupService extends ChannelStartupService {
 
     if ((cacheConf?.REDIS?.ENABLED && cacheConf?.REDIS?.URI !== '') || cacheConf?.LOCAL?.ENABLED) {
       if (await groupMetadataCache?.has(groupJid)) {
-        console.log(`Cache request for group: ${groupJid}`);
         const meta = await groupMetadataCache.get(groupJid);
 
         if (Date.now() - meta.timestamp > 3600000) {
@@ -4634,7 +4631,6 @@ export class BaileysStartupService extends ChannelStartupService {
         return meta.data;
       }
 
-      console.log(`Cache request for group: ${groupJid} - not found`);
       return await this.updateGroupMetadataCache(groupJid);
     }
 
@@ -4674,7 +4670,7 @@ export class BaileysStartupService extends ChannelStartupService {
         parsedURL.searchParams.set('timestamp', timestamp.toString());
         const url = parsedURL.toString();
 
-        let config: any = { responseType: 'arraybuffer' };
+        let config: any = { responseType: 'arraybuffer', ...publicHttpAgents() };
 
         if (this.localProxy?.enabled) {
           config = {
