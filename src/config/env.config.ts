@@ -371,6 +371,10 @@ export type Proxy = {
   PASSWORD?: string;
 };
 
+export type Outbound = {
+  ALLOW_PRIVATE_NETWORK: boolean;
+};
+
 export type AudioConverter = {
   API_URL?: string;
   API_KEY?: string;
@@ -425,6 +429,7 @@ export interface Env {
   METRICS: Metrics;
   TELEMETRY: Telemetry;
   PROXY: Proxy;
+  OUTBOUND: Outbound;
   AUDIO_CONVERTER: AudioConverter;
   FACEBOOK: Facebook;
   SENTRY: Sentry;
@@ -889,6 +894,9 @@ export class ConfigService {
         PROTOCOL: process.env?.PROXY_PROTOCOL,
         USERNAME: process.env?.PROXY_USERNAME,
         PASSWORD: process.env?.PROXY_PASSWORD,
+      },
+      OUTBOUND: {
+        ALLOW_PRIVATE_NETWORK: process.env?.OUTBOUND_ALLOW_PRIVATE_NETWORK === 'true',
       },
       AUDIO_CONVERTER: {
         API_URL: process.env?.API_AUDIO_CONVERTER,

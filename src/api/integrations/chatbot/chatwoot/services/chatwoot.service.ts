@@ -23,6 +23,7 @@ import {
   Message as MessageModel,
   MessageOrigin,
 } from '@prisma/client';
+import { downloadAttachment } from '@utils/downloadAttachment';
 import i18next from '@utils/i18n';
 import { sendTelemetry } from '@utils/sendTelemetry';
 import axios from 'axios';
@@ -1290,7 +1291,7 @@ export class ChatwootService {
       fileName = decodeURIComponent(parts[parts.length - 1]);
 
       try {
-        const download = () => axios.get(media, { responseType: 'arraybuffer', timeout: 60_000 });
+        const download = () => downloadAttachment(media, 'arraybuffer', origin.kind === 'chatwoot');
         const response = await download().catch(async (error) => {
           if (origin.kind !== 'chatwoot' || !axios.isAxiosError(error) || error.response?.status !== 404) throw error;
           await new Promise((resolve) => setTimeout(resolve, 750));
@@ -2505,49 +2506,32 @@ export class ChatwootService {
 
         const isAdsMessage = adsMessage?.title || adsMessage?.body || adsMessage?.thumbnailUrl;
         if (isAdsMessage) {
-          const imgBuffer = await axios.get(adsMessage.thumbnailUrl, { responseType: 'arraybuffer' });
-
-          const contentType = imgBuffer.headers['content-type'];
-          if (typeof contentType !== 'string') throw new Error('Media response is missing a valid Content-Type.');
-          const extension = mimeTypes.extension(contentType);
-          const mimeType = extension && mimeTypes.lookup(extension);
-
-          if (!mimeType) {
-            this.logger.warn('mimetype of Ads message not found');
-            return;
+          const title = typeof adsMessage.title === 'string' ? adsMessage.title.slice(0, 40) : '';
+          const description = typeof adsMessage.body === 'string' ? adsMessage.body.slice(0, 75) : '';
+          const sourceUrl = /^https?:\/\//i.test(adsMessage.sourceUrl || '') ? adsMessage.sourceUrl : '';
+          const caption = [bodyMessage, title && `**${title}**`, description, sourceUrl].filter(Boolean).join('\n');
+          let image: Buffer;
+          try {
+            if (!adsMessage.thumbnailUrl) throw new Error('No preview image');
+            const response = await downloadAttachment(adsMessage.thumbnailUrl, 'arraybuffer', false, {
+              maxContentLength: 5 * 1024 * 1024,
+            });
+            const img = await Jimp.read(Buffer.from(response.data));
+            img.cover({ w: 320, h: 180 });
+            image = await img.getBuffer(JimpMime.png);
+          } catch {
+            if (!caption) return;
+            return this.createMessage(instance, getConversation, caption, messageType, false, [], body,
+              'WAID:' + body.key.id, quotedMsg);
           }
-
-          const random = Math.random().toString(36).substring(7);
-          const nameFile = `${random}.${mimeTypes.extension(mimeType)}`;
-          const fileData = Buffer.from(imgBuffer.data, 'binary');
-
-          const img = await Jimp.read(fileData);
-          await img.cover({
-            w: 320,
-            h: 180,
-          });
-          const processedBuffer = await img.getBuffer(JimpMime.png);
-
-          const fileStream = new Readable();
-          fileStream._read = () => {}; // _read is required but you can noop it
-          fileStream.push(processedBuffer);
-          fileStream.push(null);
-
-          const truncStr = (str: string, len: number) => {
-            if (!str) return '';
-
-            return str.length > len ? str.substring(0, len) + '...' : str;
-          };
-
-          const title = truncStr(adsMessage.title, 40);
-          const description = truncStr(adsMessage?.body, 75);
-
+          const nameFile = 'preview.png';
+          const fileStream = Readable.from([image]);
           const send = await this.sendData(
             getConversation,
             fileStream,
             nameFile,
             messageType,
-            `${bodyMessage}\n\n\n**${title}**\n${description}\n${adsMessage.sourceUrl}`,
+            caption,
             instance,
             body,
             'WAID:' + body.key.id,

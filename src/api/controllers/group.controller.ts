@@ -14,6 +14,7 @@ import {
 } from '@api/dto/group.dto';
 import { InstanceDto } from '@api/dto/instance.dto';
 import { WAMonitoringService } from '@api/services/monitor.service';
+import { assertPublicMediaUrl } from '@utils/outboundValidation';
 
 export class GroupController {
   constructor(private readonly waMonitor: WAMonitoringService) {}
@@ -23,6 +24,7 @@ export class GroupController {
   }
 
   public async updateGroupPicture(instance: InstanceDto, update: GroupPictureDto) {
+    await assertPublicMediaUrl(update.image);
     return await this.waMonitor.waInstances[instance.instanceName].updateGroupPicture(update);
   }
 

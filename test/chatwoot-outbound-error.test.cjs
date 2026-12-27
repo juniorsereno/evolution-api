@@ -130,7 +130,11 @@ test('a PDF download failure retains the HTTP status without logging the signed 
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
-  const media = `http://127.0.0.1:${server.address().port}/file/synthetic-signature/report.pdf`;
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const prior = process.env.CHATWOOT_STORAGE_ORIGIN;
+  process.env.CHATWOOT_STORAGE_ORIGIN = origin;
+  t.after(() => { if (prior) process.env.CHATWOOT_STORAGE_ORIGIN = prior; else delete process.env.CHATWOOT_STORAGE_ORIGIN; });
+  const media = `${origin}/rails/active_storage/blobs/redirect/synthetic-signature/report.pdf`;
   const { channel, service } = groupWebhook(t, async () => ({ id: group, participants: [] }), {
     waUploadToServer: t.mock.fn(),
   });
@@ -287,4 +291,33 @@ test('a manual retry arriving while the original PDF is being prepared cannot re
     await original;
   }
   assert.equal(send.mock.callCount(), 1);
+});
+
+test('only the configured storage path can use the internal route and redirects are checked afresh', async (t) => {
+  const { downloadAttachment } = require('../dist/utils/downloadAttachment');
+  const { isInternalAddress } = require('../dist/utils/outboundAddress');
+  assert.equal(isInternalAddress('127.0.0.1'), true);
+  assert.equal(isInternalAddress('::1'), true);
+  assert.equal(isInternalAddress('::ffff:127.0.0.1'), true);
+  assert.equal(isInternalAddress('8.8.8.8'), false);
+  const paths = [];
+  const server = createServer((req, response) => {
+    paths.push(req.url);
+    if (req.url.endsWith('/direct.pdf')) response.writeHead(200).end('synthetic');
+    else response.writeHead(302, { Location: '/private' }).end();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const prior = process.env.CHATWOOT_STORAGE_ORIGIN;
+  process.env.CHATWOOT_STORAGE_ORIGIN = origin;
+  t.after(() => { if (prior) process.env.CHATWOOT_STORAGE_ORIGIN = prior; else delete process.env.CHATWOOT_STORAGE_ORIGIN; });
+  const route = '/rails/active_storage/blobs/redirect/signed/';
+  await assert.rejects(downloadAttachment(origin + route + 'direct.pdf', 'arraybuffer', false));
+  await assert.rejects(downloadAttachment(origin + '/other', 'arraybuffer', true));
+  await assert.rejects(downloadAttachment(origin + route + 'redirect.pdf', 'stream', true));
+  const response = await downloadAttachment(origin + route + 'direct.pdf', 'arraybuffer', true);
+  assert.equal(response.data.toString(), 'synthetic');
+  assert.deepEqual(paths, [route + 'redirect.pdf', route + 'direct.pdf']);
 });
