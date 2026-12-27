@@ -2214,7 +2214,7 @@ export class ChatwootService {
     return messageContent;
   }
 
-  public async eventWhatsapp(event: string, instance: InstanceDto, body: any) {
+  public async eventWhatsapp(event: string, instance: InstanceDto, body: any, onDownloadFailed?: () => void) {
     if ((event === Events.MESSAGES_UPSERT || event === Events.SEND_MESSAGE) && isReactionRemoval(body?.message)) {
       return null;
     }
@@ -2361,10 +2361,9 @@ export class ChatwootService {
         const messageType = body.key.fromMe ? 'outgoing' : 'incoming';
 
         if (isMedia) {
-          const downloadBase64 = await waInstance?.getBase64FromMediaMessage({
-            message: {
-              ...body,
-            },
+          const downloadBase64 = await waInstance.getBase64FromMediaMessage({ message: { ...body } }).catch((error) => {
+            onDownloadFailed?.();
+            throw error;
           });
 
           let nameFile: string;
@@ -2933,6 +2932,13 @@ export class ChatwootService {
   }
 
   private readonly replayingInstances = new Set<string>();
+  private readonly deferredDocuments = new Map<string, number>();
+
+  private deferStaleDocument(recordId: string, instanceName: string) {
+    const retryAt = Date.now() + 30 * 60_000;
+    this.deferredDocuments.set(recordId, retryAt);
+    this.logger.warn({ event: 'chatwoot.document.deferred', instanceName, recordId, retryAt });
+  }
 
   public deliveryTarget(provider: Pick<ChatwootDto, 'url' | 'accountId' | 'nameInbox'>): string {
     return createHash('sha256')
@@ -2943,6 +2949,9 @@ export class ChatwootService {
   public async replayPendingMessages(instance: InstanceDto): Promise<void> {
     if (this.replayingInstances.has(instance.instanceName)) return;
     this.replayingInstances.add(instance.instanceName);
+    for (const [id, until] of this.deferredDocuments) {
+      if (until <= Date.now()) this.deferredDocuments.delete(id);
+    }
     try {
       // The existing import connection provides account/inbox-scoped source-id deduplication.
       if (!this.isImportHistoryAvailable() || !this.configService.get<Chatwoot>('CHATWOOT').ENABLED) return;
@@ -2996,8 +3005,18 @@ export class ChatwootService {
                WHERE m.account_id = $1 AND m.inbox_id = $2 AND m.source_id = $3 LIMIT 1`,
               [provider.accountId, inbox.id, 'WAID:' + key.id],
             );
+            // Always reconcile a late import, even during a cooldown. Never clear a failed document.
+            const staleDocument =
+              message.messageType === 'documentMessage' && message.messageTimestamp < Date.now() / 1000 - 86400;
+            if (!existing.rows[0] && staleDocument && this.deferredDocuments.has(message.id)) continue;
             const delivered =
-              existing.rows[0] || (await delivery.eventWhatsapp(Events.MESSAGES_UPSERT, instance, message));
+              existing.rows[0] ||
+              (await delivery.eventWhatsapp(
+                Events.MESSAGES_UPSERT,
+                instance,
+                message,
+                staleDocument ? () => this.deferStaleDocument(message.id, instance.instanceName) : undefined,
+              ));
             if (delivered?.id) {
               await this.prismaRepository.message.update({
                 where: { id: message.id },
